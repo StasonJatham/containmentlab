@@ -24,6 +24,7 @@ The primary benchmark is an acting incident-response agent. It receives a SIEM a
 - Read deployment hosts, ports, and index settings from `.env` or environment overrides. Keep example values in `.env.example`. Keep application secrets in the ignored local `.env`. Use OpenSSH's existing identity and host-key configuration. Keep secrets out of source, examples, logs, manifests, and datasets.
 - Keep the CLI discoverable and readable, with strong defaults, color on a terminal, and plain headless output for schedulers.
 - Ship schema-checked training and evaluation exports ready for Hugging Face. Keep benchmark answer keys private when the evaluation must stay blind.
+- Keep recurring exports and publication unattended. Gate uploads on reproducible package and benchmark checks. Report evidence coverage and missing labels without depending on an agent or manual review for each release.
 
 ## Ponytail rules
 

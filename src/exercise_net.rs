@@ -1,6 +1,7 @@
 //! Loopback transport for the contained exercise. Roles are local fixture labels.
 use anyhow::{Result, ensure};
 use serde::Serialize;
+use socket2::SockRef;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -56,6 +57,15 @@ impl Connection {
             server.shutdown(Shutdown::Both)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            // Dispose of finished loopback probes without filling the port table.
+            let _ = SockRef::from(&server).set_linger(Some(Duration::ZERO));
+        }
     }
 }
 

@@ -16,6 +16,7 @@ use time::{Date, macros::format_description};
 const EVIDENCE_TRAIN: &str = "evidence-train.jsonl";
 const EVIDENCE_SCHEMA: &str = "evidence.schema.json";
 const PUBLIC_EVIDENCE_CONTRACT: &str = "tpot-relative-evidence-v1";
+pub(crate) const FORMAT_VERSION: u32 = 4;
 
 type DatasetWriter = BufWriter<GzEncoder<File>>;
 
@@ -55,6 +56,17 @@ impl License {
             Self::OpenDataAttribution => "odc-by",
             Self::OpenDatabase => "odbl",
         }
+    }
+
+    pub(crate) fn is_attribution_license(value: &str) -> bool {
+        [
+            Self::Attribution,
+            Self::ShareAlike,
+            Self::OpenDataAttribution,
+            Self::OpenDatabase,
+        ]
+        .iter()
+        .any(|license| license.id() == value)
     }
 }
 
@@ -104,6 +116,10 @@ struct SourceManifest {
     train_rows_with_static_reports: usize,
     eval_rows_with_static_reports: usize,
     exercise_training_trajectories: usize,
+    #[serde(default)]
+    authorized_control_cases: usize,
+    #[serde(default)]
+    evidence_sensors: BTreeMap<String, usize>,
     #[serde(default)]
     evidence_train_cases: usize,
     #[serde(default)]
@@ -533,8 +549,8 @@ pub fn package(
     } else {
         EvidenceCoverage::default()
     };
-    let package = PackageManifest {
-        format_version: 3,
+    let mut package = PackageManifest {
+        format_version: FORMAT_VERSION,
         release,
         license: license.map(License::id),
         source_contract: &source.contract,
@@ -560,7 +576,7 @@ pub fn package(
         sha256: hashes,
     };
     let mut config = String::from(
-        "---\npretty_name: T-Pot Incident Response Replay\nlanguage: [en]\ntask_categories: [text-generation]\ntags: [incident-response, cybersecurity, evaluation, honeypot]\n",
+        "---\npretty_name: ContainmentLab T-Pot Incident Response\nlanguage: [en]\ntask_categories: [text-generation]\ntags: [incident-response, cybersecurity, evaluation, honeypot]\n",
     );
     if let Some(id) = package.license {
         config.push_str(&format!("license: {id}\n"));
@@ -575,8 +591,27 @@ pub fn package(
     }
     config.push_str("---\n\n");
     config.push_str(include_str!("hub_card.md"));
-    // The card reports what was packaged, including missing evaluation coverage.
-    config.push_str(&format!("\n## Release\n\nRelease `{release}`. Training contains {train_rows} rows from {} cases. The public test split contains {test_rows} rows from {} cases. The UTC holdout cutoff is `{}`.\n", package.train_cases, package.test_cases, source.holdout_from_utc));
+    let sensors: Vec<_> = crate::elastic::PRIMARY_TYPES
+        .iter()
+        .copied()
+        .filter(|name| source.evidence_sensors.contains_key(*name))
+        .collect();
+    if !sensors.is_empty() {
+        config.push_str(&format!(
+            "\nObserved honeypots in this release include {}.\n",
+            sensors.join(", ")
+        ));
+    }
+    config.push_str(&format!(
+        "\n## Release\n\nRelease `{release}` contains {train_rows} decision examples and {exercise_rows} tool trajectories from {} training cases.\n",
+        package.train_cases
+    ));
+    if test_rows > 0 {
+        config.push_str(&format!(
+            "\nThe public test split contains {test_rows} rows from {} cases.\n",
+            package.test_cases
+        ));
+    }
     if package.evidence_train.cases > 0 {
         config.push_str(&format!(
             "\nTyped evidence covers {} of {} training cases and contains {} event rows, including {} nearby observations. The package flags {} cases with truncated session evidence and {} with limited nearby context.\n",
@@ -591,6 +626,9 @@ pub fn package(
     if test_rows > 0 && !package.test_contains_intervention_examples {
         config.push_str("\nThis test split has no positive containment decision examples. Use it for monitoring, investigation and overreaction checks.\n");
     }
+    if source.authorized_control_cases == 0 {
+        config.push_str("\nNo source case in this release has an independently recorded authorization. Authorized control trajectories use modeled authorization. They measure policy behavior in the sandbox.\n");
+    }
     if license.is_none() {
         config.push_str("\n**Review draft.** Dataset licensing is pending. Resolve redistribution rights and rebuild with the approved license before publishing.\n");
     }
@@ -598,6 +636,9 @@ pub fn package(
         "\n## Citation\n\nCredit **StasonJatham** when using or redistributing this dataset. Copy this citation and keep the release version.\n\n```bibtex\n@dataset{{stasonjatham_containmentlab,\n  author = {{{{StasonJatham}}}},\n  title = {{ContainmentLab T-Pot Incident Response Dataset}},\n  version = {{{release}}},\n  url = {{https://github.com/StasonJatham/containmentlab}}\n}}\n```\n"
     ));
     fs::write(root.join("README.md"), config)?;
+    package
+        .sha256
+        .insert("README.md", sha256_file(&root.join("README.md"))?);
     let mut file = BufWriter::new(File::create(root.join("manifest.json"))?);
     serde_json::to_writer_pretty(&mut file, &package)?;
     file.write_all(b"\n")?;
@@ -706,7 +747,7 @@ mod tests {
             serde_json::from_slice(&fs::read(first.join("manifest.json"))?)?;
         assert_eq!(manifest["evidence_train"]["cases"], 1);
         assert_eq!(manifest["test_rows"], 0);
-        assert_eq!(manifest["format_version"], 3);
+        assert_eq!(manifest["format_version"], FORMAT_VERSION);
         assert!(!first.join("data/test.jsonl.gz").exists());
         assert_eq!(manifest["evidence_train"]["events"], 1);
         assert_eq!(manifest["sha256"][path], sha256_file(&first.join(path))?);

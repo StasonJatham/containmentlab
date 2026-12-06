@@ -4,6 +4,8 @@
 
 Turn T-Pot telemetry into datasets for training and evaluating incident-response agents. ContainmentLab runs on your workstation, reads Elasticsearch through SSH, and builds local training data and executable SIEM/SOAR exercises. Your T-Pot needs no additional agent. [Example output](examples/README.md)
 
+[Training dataset](https://huggingface.co/datasets/Meow23423432/containmentlab-tpot-ir) · [Open development benchmark](https://huggingface.co/datasets/Meow23423432/containmentlab-tpot-ir-benchmark)
+
 ## Quickstart
 
 ### 1. Build from source
@@ -79,9 +81,26 @@ Schedule `/absolute/path/to/containmentlab/containmentlab --headless` from cron 
 
 Use `--snapshot snapshots/evidence-v1` to build from the named backfill. The Hub package uses gzip-compressed JSONL for decision rows, exercise trajectories, and typed observed evidence. Searchable releases keep held-out timelines and decision prompts in the local replay package. For publication, supply the approved **dataset** `--license-id` and `--license-file` and upload only `hub/`.
 
+### Weekly updates
+
+Install the official `hf` CLI and set `HF_DATASET_REPO` and a dataset-scoped `HF_TOKEN` in your local `.env`. Run the collector and build a new release after reviewing the data and license.
+
+```sh
+./containmentlab --headless
+./containmentlab release v0.7.2 --train-only --license-id cc-by-4.0 --license-file DATASET-LICENSE
+./containmentlab publish v0.7.2 --dry-run
+./containmentlab publish v0.7.2
+```
+
+Use a new version each week. The upload sends only the verified training package, creates a private Hub repository if needed, and preserves the visibility of an existing repository. Retry an interrupted upload with the same version. Each release includes the accumulated training set, with the frozen benchmark stored locally.
+
+Publishing checks package integrity and reruns the reference benchmark automatically. See the dataset card for coverage.
+
+Use a new `release --directory` when the benchmark policy or holdout changes.
+
 ## License
 
-The software is licensed under [Apache-2.0](LICENSE). Generated datasets require their own redistribution terms.
+The software is licensed under [Apache-2.0](LICENSE). The ContainmentLab dataset uses [CC BY 4.0](DATASET-LICENSE).
 
 ## Citation
 

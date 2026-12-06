@@ -36,7 +36,7 @@ const COWRIE: &[(&str, &str, i64)] = &[
     ("cowrie.session.file_download.failed", "download_failed", 3),
     ("cowrie.session.closed", "session_closed", 9),
 ];
-const PRIMARY_TYPES: &[&str] = &[
+pub(crate) const PRIMARY_TYPES: &[&str] = &[
     "Cowrie",
     "Heralding",
     "Redishoneypot",
@@ -328,6 +328,7 @@ fn sanitize(hit: &Value, id: String) -> Result<Event<'_>> {
                 Some("adbhoney.session.connect") => "connect",
                 Some("adbhoney.session.closed") => "session_closed",
                 Some("adbhoney.command.input") => "command",
+                Some("adbhoney.session.file_upload") => "upload_observed",
                 _ => "unclassified",
             };
             ("adb", kind)
@@ -401,7 +402,9 @@ fn sanitize(hit: &Value, id: String) -> Result<Event<'_>> {
     }
     .filter(|n| (100..=599).contains(n));
     let artifact = match (sensor, kind) {
-        ("Cowrie", "upload_observed" | "download_observed") => row.get("shasum"),
+        ("Cowrie", "upload_observed" | "download_observed") | ("Adbhoney", "upload_observed") => {
+            row.get("shasum")
+        }
         ("Glutton", _) => row.get("payload_hash"),
         _ => None,
     };
@@ -1057,6 +1060,12 @@ mod tests {
         assert_eq!(later.kind, "command");
         assert_eq!(later.detail, None);
         let hash = "a".repeat(64);
+        adb["_source"]["eventid"] = json!("adbhoney.session.file_upload");
+        adb["_source"]["shasum"] = json!(hash);
+        let upload = normalize(&adb)?;
+        assert_eq!(upload.group, original);
+        assert_eq!(upload.kind, "upload_observed");
+        assert_eq!(upload.artifact_sha256, Some(hash.as_str()));
         let glutton = project(
             "capture",
             json!({

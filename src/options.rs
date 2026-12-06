@@ -49,12 +49,14 @@ pub enum Command {
     },
     /// Build a local replay and Hugging Face package together
     Release(Release),
+    /// Upload a reviewed training release to Hugging Face
+    Publish(Publish),
     /// Grade predictions or independent exercise measurements
     Grade {
         #[command(subcommand)]
         mode: Grade,
     },
-    /// Run one private SIEM/SOAR exercise over JSON Lines
+    /// Run one SIEM/SOAR exercise over JSON Lines
     Exercise { release: PathBuf, id: String },
 }
 
@@ -111,12 +113,32 @@ pub struct Release {
     pub train_only: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct Publish {
+    /// Immutable local release version
+    pub version: String,
+    /// Release series directory (defaults to releases in the project)
+    #[arg(long)]
+    pub directory: Option<PathBuf>,
+    /// Validate the local upload package without a token or network access
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Grade {
     /// Execute held-out tool traces, or verify reference and naive baselines
     Exercise {
         release: PathBuf,
         calls: Option<PathBuf>,
+    },
+    /// Prepare a public development benchmark disjoint from protected releases
+    PrepareBenchmark {
+        output: PathBuf,
+        #[arg(long = "from", required = true)]
+        sources: Vec<PathBuf>,
+        #[arg(long = "exclude", required = true)]
+        protected: Vec<PathBuf>,
     },
     /// Score decisions against a release's private references
     Replay {
@@ -229,7 +251,7 @@ impl Config {
         Ok(Self { root, values })
     }
 
-    fn value(&self, name: &str) -> Option<String> {
+    pub(crate) fn value(&self, name: &str) -> Option<String> {
         env::var(name)
             .ok()
             .or_else(|| self.values.get(name).cloned())
@@ -265,6 +287,12 @@ impl Config {
     pub fn state(&self) -> PathBuf {
         self.path("TPOT_STATE_DIR")
             .unwrap_or_else(|| self.root.join("data"))
+    }
+
+    pub fn release_series(&self, override_path: Option<PathBuf>) -> PathBuf {
+        override_path
+            .or_else(|| self.path("TPOT_RELEASE_DIR"))
+            .unwrap_or_else(|| self.root.join("releases"))
     }
 
     pub fn headless(&self) -> Result<bool> {
