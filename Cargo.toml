@@ -1,8 +1,8 @@
 [package]
-name = "pottrace"
-version = "0.2.0"
+name = "containmentlab"
+version = "0.2.1"
 description = "Build incident-response datasets and SIEM/SOAR exercises from T-Pot over SSH"
-repository = "https://github.com/StasonJatham/pottrace"
+repository = "https://github.com/StasonJatham/containmentlab"
 edition = "2024"
 rust-version = "1.96"
 

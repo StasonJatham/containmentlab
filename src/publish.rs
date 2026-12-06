@@ -381,7 +381,7 @@ pub(crate) fn snapshot_base(root: &Path, state: &Path) -> Result<std::path::Path
 
 pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
     let water: i64 = setting(db, "watermark")?
-        .context("Cache is empty. Run ./pottrace sync first.")?
+        .context("Cache is empty. Run ./containmentlab sync first.")?
         .parse()?;
     let root = project_root()?;
     let default_base = snapshot_base(&root, &o.state)?;

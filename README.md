@@ -1,8 +1,8 @@
-<img src="assets/pottrace.png" width="112" height="112" alt="PotTrace icon">
+<img src="assets/containmentlab.png" width="112" height="112" alt="ContainmentLab icon">
 
-# PotTrace
+# ContainmentLab
 
-PotTrace is a Rust CLI that turns T-Pot telemetry into incident-response training data, held-out replays, and controlled SIEM/SOAR exercises. Collection uses the existing OpenSSH connection and the server’s curl against its Elasticsearch loopback listener. See the [synthetic examples](examples/README.md) for the exported chat rows and tool trajectories.
+ContainmentLab is a Rust CLI that turns T-Pot telemetry into incident-response training data, held-out replays, and controlled SIEM/SOAR exercises. Collection uses the existing OpenSSH connection and the server’s curl against its Elasticsearch loopback listener. See the [synthetic examples](examples/README.md) for the exported chat rows and tool trajectories, or the [agent skill](SKILL.md) for operational workflows.
 
 ## Build from source
 
@@ -20,7 +20,7 @@ to finish. From the checkout, run:
 brew install sqlite pkgconf
 export PKG_CONFIG_PATH="$(brew --prefix sqlite)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cargo build --release --locked
-./target/release/pottrace --help
+./target/release/containmentlab --help
 ```
 
 ### Linux (x86-64)
@@ -33,7 +33,7 @@ with SQLite development files version 3.45.3 or newer.
 sudo apt update
 sudo apt install build-essential pkg-config libsqlite3-dev openssh-client
 cargo build --release --locked
-./target/release/pottrace --help
+./target/release/containmentlab --help
 ```
 
 ### Windows (x86-64) via WSL 2
@@ -48,11 +48,11 @@ wsl --install -d Ubuntu-26.04
 
 Open the Ubuntu terminal, install Rust with rustup **inside Ubuntu**, and put
 the source checkout under your Linux home directory, such as
-`~/Code/pottrace`. Follow the Linux build instructions above from
+`~/Code/containmentlab`. Follow the Linux build instructions above from
 that checkout. Use the Ubuntu terminal for the first run and configure your
 T-Pot SSH alias and pinned host key inside WSL.
 
-The release binary is `target/release/pottrace`. The `./pottrace`
+The release binary is `target/release/containmentlab`. The `./containmentlab`
 launcher reuses it and rebuilds it after source changes.
 
 ## First run
@@ -64,7 +64,7 @@ your collector, from this checkout:
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes my-tpot true
 cp .env.example .env
 # Edit TPOT_SSH_HOST in .env to match my-tpot.
-./pottrace
+./containmentlab
 ```
 
 Set `TPOT_SSH_HOST`, `TPOT_ELASTIC_HOST`, `TPOT_ELASTIC_PORT`, and `TPOT_INDEX_PATTERN` in `.env`. The template shows a common T-Pot configuration. Set `TPOT_SSH_PORT` if you need to override the port from your SSH configuration. SSH identity and host verification use OpenSSH configuration.
@@ -76,28 +76,28 @@ in your SSH configuration. Use a separate state directory per T-Pot source.
 ## Deploy just the client binary
 
 On a compatible build host, `cargo build --release --locked` produces
-`target/release/pottrace`. Copy the binary to the collector with the
+`target/release/containmentlab`. Copy the binary to the collector with the
 required SQLite runtime. The standalone executable takes its project root from
 `TPOT_PROJECT_ROOT` or the current directory. This root supplies `.env`, the
 default cache and the dataset directory. For example, on a prepared collector:
 
 ```sh
-TPOT_PROJECT_ROOT="$HOME/tpot-data" /usr/local/bin/pottrace run --headless
+TPOT_PROJECT_ROOT="$HOME/tpot-data" /usr/local/bin/containmentlab run --headless
 ```
 
 ## Examples
 
 | Goal | Command |
 | --- | --- |
-| See commands, defaults and examples | `./pottrace --help` |
-| Sync and build a fresh snapshot | `./pottrace` |
-| Collect without exporting | `./pottrace sync` |
-| Build from the cache without contacting the server | `./pottrace export` |
-| Keep just two days of cached events | `TPOT_RETENTION_DAYS=2 ./pottrace` |
-| Save an additional named release | `./pottrace export --out ./release-01` |
-| Start a separate 48-hour backfill | `./pottrace run --lookback 48 --state ./data/backfill --out ./snapshots/backfill-01` |
-| Poll every 15 minutes and export once per UTC day | `./pottrace watch` |
-| Score predictions and save the JSON report | `./pottrace grade triage ./release-01 ./answers.jsonl > scores.json` |
+| See commands, defaults and examples | `./containmentlab --help` |
+| Sync and build a fresh snapshot | `./containmentlab` |
+| Collect without exporting | `./containmentlab sync` |
+| Build from the cache without contacting the server | `./containmentlab export` |
+| Keep just two days of cached events | `TPOT_RETENTION_DAYS=2 ./containmentlab` |
+| Save an additional named release | `./containmentlab export --out ./release-01` |
+| Start a separate 48-hour backfill | `./containmentlab run --lookback 48 --state ./data/backfill --out ./snapshots/backfill-01` |
+| Poll every 15 minutes and export once per UTC day | `./containmentlab watch` |
+| Score predictions and save the JSON report | `./containmentlab grade triage ./release-01 ./answers.jsonl > scores.json` |
 
 Defaults for the cache and snapshots are relative to the project. Explicit paths
 are relative to your working directory. Keep using the same cache for a dataset
@@ -111,21 +111,21 @@ Choose one scheduler per cache. The process account needs the same working
 non-interactive SSH alias, pinned host key and credentials as your terminal.
 
 After the first build, schedulers can use the launcher directly. For a
-checkout at `$HOME/Code/pottrace`, this cron entry runs daily at 02:15.
+checkout at `$HOME/Code/containmentlab`, this cron entry runs daily at 02:15.
 
 ```cron
-15 2 * * * "$HOME/Code/pottrace/pottrace" run --headless
+15 2 * * * "$HOME/Code/containmentlab/containmentlab" run --headless
 ```
 
 For a Linux systemd user service, save the following as
-`~/.config/systemd/user/pottrace.service`.
+`~/.config/systemd/user/containmentlab.service`.
 
 ```ini
 [Unit]
 Description=T-Pot dataset collection
 
 [Service]
-ExecStart=%h/Code/pottrace/pottrace watch --headless
+ExecStart=%h/Code/containmentlab/containmentlab watch --headless
 Restart=on-failure
 RestartSec=60
 
@@ -135,8 +135,8 @@ WantedBy=default.target
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now pottrace.service
-journalctl --user -u pottrace.service -f
+systemctl --user enable --now containmentlab.service
+journalctl --user -u containmentlab.service -f
 ```
 
 ## What goes into a case
@@ -171,7 +171,7 @@ For scoring, save model answers as one JSON object per line with this shape:
 ```
 
 ```sh
-./pottrace grade triage ./release-01 predictions.jsonl
+./containmentlab grade triage ./release-01 predictions.jsonl
 ```
 
 Every snapshot includes a Hugging Face Dataset Card with separate SFT and triage
@@ -186,7 +186,7 @@ One command builds the replay and prepares its Hugging Face directory from
 the configured cache's current export.
 
 ```sh
-./pottrace release v0.6.0
+./containmentlab release v0.6.0
 ```
 
 The version goes under `releases/v0.6.0/`. Only `hub/` is the upload directory.
@@ -240,7 +240,7 @@ numbers. The evaluator keeps the final score and fixtures outside the model
 context. The file paths belong to the evaluator.
 
 ```sh
-./pottrace exercise ./releases/v0.6.0 HELD_OUT_ID
+./containmentlab exercise ./releases/v0.6.0 HELD_OUT_ID
 ```
 
 Exercises separate the observed honeypot timeline from the supplied asset
@@ -255,7 +255,7 @@ The release includes the offline decision replay as well as the interactive
 exercise benchmark.
 
 ```sh
-./pottrace grade replay ./releases/v0.6.0 answers.jsonl
+./containmentlab grade replay ./releases/v0.6.0 answers.jsonl
 ```
 
 Predict one object per task. The ID comes from `share/tasks.jsonl`. A submission
@@ -329,7 +329,7 @@ and report and removes the verified finding. The grader checks the decision
 appropriate to each evidence set.
 
 ```sh
-./pottrace grade outcomes ./releases/v0.6.0 ./exercise-measurements.jsonl
+./containmentlab grade outcomes ./releases/v0.6.0 ./exercise-measurements.jsonl
 ```
 
 Give this separate grader measurements from a controlled environment and an

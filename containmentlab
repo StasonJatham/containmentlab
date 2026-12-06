@@ -2,7 +2,7 @@
 set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 export TPOT_PROJECT_ROOT="$project"
-binary="$project/target/release/pottrace"
+binary="$project/target/release/containmentlab"
 for input in "$project"/src/*.rs "$project"/src/*.sql "$project"/src/*.txt "$project"/src/*.painless "$project"/schemas/*.json \
              "$project/Cargo.toml" "$project/Cargo.lock" "$project/dataset-card.md"
 do
@@ -10,7 +10,7 @@ do
         cargo=$(command -v cargo || true)
         if [ -z "$cargo" ]; then cargo="${HOME:-}/.cargo/bin/cargo"; fi
         if [ ! -x "$cargo" ]; then
-            echo "Install Rust and Cargo to build this checkout, or run a locally built pottrace binary." >&2
+            echo "Install Rust and Cargo to build this checkout, or run a locally built containmentlab binary." >&2
             exit 1
         fi
         "$cargo" build --manifest-path "$project/Cargo.toml" --target-dir "$project/target" --release --locked

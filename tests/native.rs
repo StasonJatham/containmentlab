@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const BIN: &str = env!("CARGO_BIN_EXE_pottrace");
+const BIN: &str = env!("CARGO_BIN_EXE_containmentlab");
 
 fn run(root: &Path) -> Command {
     let mut cmd = Command::new(BIN);

@@ -1,6 +1,6 @@
 # Synthetic output
 
-These two examples came from fabricated source events processed by PotTrace.
+These two examples came from fabricated source events processed by ContainmentLab.
 They contain no honeypot traffic, credentials, captured files, or private
 evaluation answers.
 

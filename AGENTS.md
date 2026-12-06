@@ -1,4 +1,6 @@
-# PotTrace
+# ContainmentLab
+
+See [SKILL.md](SKILL.md) for running the collector, packaging releases, and evaluating agents.
 
 ## Goal
 

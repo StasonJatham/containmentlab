@@ -12,7 +12,7 @@ const MAX_DAYS: i64 = 36_600;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "pottrace",
+    name = "containmentlab",
     version,
     about = "Collect T-Pot telemetry and build incident-response datasets.",
     after_help = "Without a command, run once. Configure SSH and advanced defaults in .env."
