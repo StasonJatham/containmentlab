@@ -4,6 +4,10 @@
 
 Turn T-Pot telemetry into datasets for training and evaluating incident-response agents. ContainmentLab runs on your workstation, reads Elasticsearch through SSH, and builds local training data and executable SIEM/SOAR exercises. Your T-Pot needs no additional agent. [Example output](examples/README.md)
 
+[Training dataset](https://huggingface.co/datasets/Meow23423432/containmentlab-tpot-ir) · [Open development benchmark](https://huggingface.co/datasets/Meow23423432/containmentlab-tpot-ir-benchmark)
+
+Use the training dataset for incident-response decisions, tool use, and reconstruction of sanitized T-Pot timelines. File observations expose metadata such as SHA-256 hashes. The open benchmark scores evidence use, containment timing, and service availability in a local sandbox. See each dataset card for counts and coverage.
+
 ## Quickstart
 
 ### 1. Build from source
