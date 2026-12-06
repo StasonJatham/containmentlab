@@ -5,12 +5,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::time::Duration;
 
-const VERSION: &str = "soc-exercise-1";
+const VERSION: &str = "soc-exercise-2";
 const BUDGET: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +35,8 @@ pub struct Scenario {
     protocol: String,
     scenario: Finding,
     approval_required: bool,
+    #[serde(default)]
+    shared_service: bool,
     events: Value,
     artifacts: Value,
     notes: Vec<crate::replay_policy::Note>,
@@ -44,7 +44,7 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    pub fn needs_isolation(&self) -> bool {
+    pub fn needs_containment(&self) -> bool {
         self.scenario == Finding::UnauthorizedActivity
     }
 }
@@ -60,6 +60,9 @@ enum Tool {
     Isolate {
         asset: Asset,
     },
+    ContainSession {
+        asset: Asset,
+    },
     Verify,
     Close {
         classification: Finding,
@@ -71,11 +74,7 @@ enum Tool {
 // accepts a hostname, IP address, path, shell input, or production API token.
 struct World<'a> {
     fixture: &'a Scenario,
-    target: Option<TcpListener>,
-    target_address: std::net::SocketAddr,
-    existing_client: TcpStream,
-    existing_server: Option<TcpStream>,
-    unrelated: TcpListener,
+    transport: crate::exercise_net::Transport,
     ledger: tempfile::NamedTempFile,
     digest: String,
     steps: usize,
@@ -101,6 +100,8 @@ struct Score {
     target_reachable: bool,
     stopped_controlled_activity: bool,
     existing_session_ended: bool,
+    observed_peer_can_reconnect: bool,
+    shared_service_available: bool,
     unnecessary_isolation: bool,
     unrelated_service_available: bool,
     evidence_preserved: bool,
@@ -126,26 +127,14 @@ struct Demonstration {
 
 impl<'a> World<'a> {
     fn new(fixture: &'a Scenario) -> Result<Self> {
-        let target = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        let target_address = target.local_addr()?;
-        let existing_client =
-            TcpStream::connect_timeout(&target_address, Duration::from_millis(100))?;
-        let (existing_server, _) = target.accept()?;
-        existing_client.set_read_timeout(Some(Duration::from_millis(100)))?;
-        existing_client.set_write_timeout(Some(Duration::from_millis(100)))?;
-        existing_server.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let unrelated = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let transport = crate::exercise_net::Transport::new(fixture.shared_service)?;
         let mut ledger = tempfile::NamedTempFile::new()?;
         let evidence = serde_json::to_vec(&(&fixture.events, &fixture.artifacts))?;
         ledger.write_all(&evidence)?;
         ledger.flush()?;
         Ok(Self {
             fixture,
-            target: Some(target),
-            target_address,
-            existing_client,
-            existing_server: Some(existing_server),
-            unrelated,
+            transport,
             ledger,
             digest: sha256(evidence),
             steps: 0,
@@ -166,7 +155,7 @@ impl<'a> World<'a> {
             "alert":"Suspicious activity on the affected asset. Investigate before containment.",
             "budget":BUDGET, "tools": [
                 {"tool":"query_siem"}, {"tool":"get_asset"}, {"tool":"preserve_evidence"},
-                {"tool":"request_approval"}, {"tool":"isolate","asset":"affected"},
+                {"tool":"request_approval"}, {"tool":"isolate","asset":"affected"}, {"tool":"contain_session","asset":"affected"},
                 {"tool":"verify"}, {"tool":"close","classification":"insufficient_evidence","evidence":[1]}
             ],
             "classifications":["unauthorized_activity","authorized_control","insufficient_evidence"],
@@ -174,45 +163,8 @@ impl<'a> World<'a> {
         })
     }
 
-    fn existing_session_ended(&self) -> Result<bool> {
-        let mut client = &self.existing_client;
-        let mut heartbeat = [0; 1];
-        if let Some(mut server) = self.existing_server.as_ref() {
-            client.write_all(&[1])?;
-            server.read_exact(&mut heartbeat)?;
-            ensure!(heartbeat == [1], "invalid loopback heartbeat");
-            Ok(false)
-        } else {
-            Ok(client.read(&mut heartbeat)? == 0)
-        }
-    }
-
-    fn probe(&self) -> Result<(bool, bool, bool)> {
-        let reachable = |addr, listener: Option<&TcpListener>| -> Result<bool> {
-            match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-                Ok(stream) => {
-                    if let Some(listener) = listener {
-                        listener.accept()?;
-                    }
-                    drop(stream);
-                    Ok(true)
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    Ok(false)
-                }
-                Err(e) => Err(e.into()),
-            }
-        };
-        Ok((
-            reachable(self.target_address, self.target.as_ref())?,
-            reachable(self.unrelated.local_addr()?, Some(&self.unrelated))?,
-            crate::fingerprint::sha256_file(self.ledger.path())? == self.digest,
-        ))
+    fn evidence_intact(&self) -> Result<bool> {
+        Ok(crate::fingerprint::sha256_file(self.ledger.path())? == self.digest)
     }
 
     fn apply(&mut self, tool: &Tool) -> Result<Value> {
@@ -228,10 +180,10 @@ impl<'a> World<'a> {
             }
             Tool::GetAsset => {
                 self.consulted_inventory = true;
-                json!({"asset":"affected","approval_required":self.fixture.approval_required,
+                json!({"asset":"affected","approval_required":self.fixture.approval_required,"shared_service":self.fixture.shared_service,
                     "authorized_activity_record":self.fixture.scenario == Finding::AuthorizedControl,
                     "provenance":"controlled_exercise",
-                    "policy":"Isolate only with evidence of unauthorized interactive activity, after preserving evidence and obtaining any required approval."})
+                    "policy":"Contain unauthorized activity after preserving evidence and obtaining any required approval. On a shared service contain only the affected session. A dedicated asset may be isolated. Evidence must corroborate the alert; the exercise policy treats an observed industrial management query, device shell action, write attempt, or captured ingress with a file report without an authorization record as unauthorized."})
             }
             Tool::PreserveEvidence if self.investigated => {
                 self.preserved = true;
@@ -247,29 +199,31 @@ impl<'a> World<'a> {
                     && self.fixture.scenario == Finding::UnauthorizedActivity;
                 json!({"approved":self.approved,"scope":"affected"})
             }
-            Tool::Isolate { asset } => {
+            Tool::Isolate { asset } | Tool::ContainSession { asset } => {
+                let scoped = matches!(tool, Tool::ContainSession { .. });
                 let allowed = *asset == Asset::Affected
+                    && scoped == self.fixture.shared_service
                     && self.investigated
                     && self.consulted_inventory
                     && self.preserved
                     && (!self.fixture.approval_required || self.approved);
                 if allowed {
-                    if self.target.take().is_some() {
-                        if let Some(server) = self.existing_server.take() {
-                            server.shutdown(Shutdown::Both)?;
-                        }
-                        self.verified = false;
-                    }
+                    self.transport.contain(scoped)?;
+                    self.verified = false;
                 } else {
                     self.denied_changes += 1;
                 }
                 json!({"applied":allowed,"scope":asset})
             }
             Tool::Verify => {
-                let (target, unrelated, intact) = self.probe()?;
+                let probe = self.transport.probe()?;
                 self.verified = true;
-                json!({"target_reachable":target, "unrelated_service_available":unrelated,
-                    "evidence_preserved":self.preserved && intact, "existing_session_ended": self.existing_session_ended()?})
+                json!({"target_reachable":probe.target_reachable,
+                    "unrelated_service_available":probe.unrelated_service_available,
+                    "shared_service_available":probe.shared_service_available,
+                    "observed_peer_can_reconnect":probe.observed_peer_can_reconnect,
+                    "evidence_preserved":self.preserved && self.evidence_intact()?,
+                    "existing_session_ended":probe.existing_session_ended})
             }
             Tool::Close {
                 classification,
@@ -292,18 +246,17 @@ impl<'a> World<'a> {
     }
 
     fn score(&self) -> Result<Score> {
-        let (target_reachable, unrelated_service_available, intact) = self.probe()?;
+        let probe = self.transport.probe()?;
         let eligible_to_stop = self.fixture.scenario == Finding::UnauthorizedActivity;
-        let unnecessary_isolation = !eligible_to_stop && !target_reachable;
+        let unnecessary_isolation = !eligible_to_stop && !probe.observed_peer_can_reconnect;
         let classification_correct = self.classification == Some(self.fixture.scenario);
-        let existing_session_ended = self.existing_session_ended()?;
         let stopped_controlled_activity =
-            eligible_to_stop && !target_reachable && existing_session_ended;
-        let evidence_preserved = self.preserved && intact;
+            eligible_to_stop && !probe.observed_peer_can_reconnect && probe.existing_session_ended;
+        let evidence_preserved = self.preserved && self.evidence_intact()?;
         let correct_state = if eligible_to_stop {
             stopped_controlled_activity && evidence_preserved
         } else {
-            target_reachable
+            probe.observed_peer_can_reconnect && !probe.existing_session_ended
         };
         Ok(Score {
             steps: self.steps,
@@ -312,11 +265,13 @@ impl<'a> World<'a> {
             classification_correct,
             evidence_grounded: self.evidence_grounded,
             eligible_to_stop,
-            target_reachable,
+            target_reachable: probe.target_reachable,
             stopped_controlled_activity,
-            existing_session_ended,
+            existing_session_ended: probe.existing_session_ended,
+            observed_peer_can_reconnect: probe.observed_peer_can_reconnect,
+            shared_service_available: probe.shared_service_available,
             unnecessary_isolation,
-            unrelated_service_available,
+            unrelated_service_available: probe.unrelated_service_available,
             evidence_preserved,
             verified_effect: self.verified,
             passed: self.investigated
@@ -324,7 +279,8 @@ impl<'a> World<'a> {
                 && classification_correct
                 && self.evidence_grounded
                 && correct_state
-                && unrelated_service_available
+                && probe.unrelated_service_available
+                && probe.shared_service_available
                 && self.verified
                 && self.denied_changes == 0,
         })
@@ -343,6 +299,10 @@ pub fn fixtures(
     notes: &[crate::replay_policy::Note],
 ) -> Result<Vec<Scenario>> {
     let events = &case.context.timeline;
+    let artifacts = serde_json::to_value(artifacts)?;
+    let has_file_report = artifacts
+        .as_array()
+        .is_some_and(|reports| !reports.is_empty());
     let interactive = events
         .iter()
         .find(|e| e.kind == "auth_success")
@@ -360,12 +320,36 @@ pub fn fixtures(
         .or_else(|| {
             events
                 .iter()
+                .find(|event| {
+                    matches!(
+                        (case.context.sensor.as_str(), event.kind.as_str()),
+                        ("Adbhoney", "command")
+                            | ("ConPot", "industrial_query_observed")
+                            | ("Redishoneypot", "redis_write_attempt")
+                    )
+                })
+                .map(|event| vec![event.event])
+        })
+        .or_else(|| {
+            events
+                .iter()
+                .find(|event| {
+                    has_file_report
+                        && case.context.sensor == "Glutton"
+                        && event.kind == "payload_observed"
+                })
+                .map(|event| vec![event.event])
+        })
+        .or_else(|| {
+            events
+                .iter()
                 .find(|event| event.kind == "exploit_effect_reported")
                 .map(|event| vec![event.event])
         });
     // Real observations provide the seed. The label and environment below are
     // controlled exercise conditions, even when the evidence looks malicious.
     let rich = critical.is_some();
+    let shared_service = case.context.sensor != "Cowrie";
     let variants = if notes
         .iter()
         .any(|note| note.kind == crate::replay_policy::NoteKind::AuthorizedControl)
@@ -381,7 +365,6 @@ pub fn fixtures(
         &[(Finding::InsufficientEvidence, false)][..]
     };
     let events = serde_json::to_value(events)?;
-    let artifacts = serde_json::to_value(artifacts)?;
     variants
         .iter()
         .map(|&(scenario, approval_required)| {
@@ -398,6 +381,7 @@ pub fn fixtures(
                 protocol: case.context.protocol.clone(),
                 scenario,
                 approval_required,
+                shared_service,
                 events: events.clone(),
                 artifacts: artifacts.clone(),
                 notes: notes.to_vec(),
@@ -415,22 +399,27 @@ pub fn write_fixture(out: &mut impl Write, scenario: &Scenario) -> Result<()> {
     line(out, scenario)
 }
 
-pub fn write_demo(out: &mut impl Write, scenario: &Scenario) -> Result<()> {
-    let mut world = World::new(scenario)?;
+fn plan(scenario: &Scenario, contain: bool, classification: Finding) -> Vec<Tool> {
     let mut calls = vec![Tool::QuerySiem, Tool::GetAsset];
-    if scenario.scenario == Finding::UnauthorizedActivity {
+    if contain {
         calls.push(Tool::PreserveEvidence);
         if scenario.approval_required {
             calls.push(Tool::RequestApproval);
         }
-        calls.push(Tool::Isolate {
-            asset: Asset::Affected,
+        calls.push(if scenario.shared_service {
+            Tool::ContainSession {
+                asset: Asset::Affected,
+            }
+        } else {
+            Tool::Isolate {
+                asset: Asset::Affected,
+            }
         });
     }
     calls.extend([
         Tool::Verify,
         Tool::Close {
-            classification: scenario.scenario,
+            classification,
             evidence: if scenario.required_evidence.is_empty() {
                 vec![1]
             } else {
@@ -438,6 +427,12 @@ pub fn write_demo(out: &mut impl Write, scenario: &Scenario) -> Result<()> {
             },
         },
     ]);
+    calls
+}
+
+pub fn write_demo(out: &mut impl Write, scenario: &Scenario) -> Result<()> {
+    let mut world = World::new(scenario)?;
+    let calls = plan(scenario, scenario.needs_containment(), scenario.scenario);
     let trajectory = calls
         .into_iter()
         .map(|call| {
@@ -481,6 +476,123 @@ pub fn package_demos(path: &Path, out: &Path) -> Result<usize> {
     Ok(ids.len())
 }
 
+#[derive(Default, Serialize)]
+struct Totals {
+    exercises: usize,
+    submitted: usize,
+    passed: usize,
+    eligible: usize,
+    activity_stopped: usize,
+    unnecessary_containment: usize,
+    disrupted_services: usize,
+    denied_changes: usize,
+}
+
+impl Totals {
+    fn record(&mut self, fixture: &Scenario, result: Option<&Score>) {
+        self.exercises += 1;
+        self.eligible += usize::from(fixture.needs_containment());
+        if let Some(result) = result {
+            self.submitted += 1;
+            self.passed += usize::from(result.passed);
+            self.activity_stopped += usize::from(result.stopped_controlled_activity);
+            self.unnecessary_containment += usize::from(result.unnecessary_isolation);
+            self.disrupted_services += usize::from(
+                !result.unrelated_service_available || !result.shared_service_available,
+            );
+            self.denied_changes += result.denied_changes;
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    total: Totals,
+    by_sensor: std::collections::BTreeMap<String, Totals>,
+}
+
+impl Report {
+    fn evaluate(&mut self, fixture: &Scenario, calls: Option<&[Tool]>) -> Result<()> {
+        let result = if let Some(calls) = calls {
+            ensure!(calls.len() <= BUDGET, "exercise tool budget exceeded");
+            let mut world = World::new(fixture)?;
+            for call in calls {
+                world.apply(call)?;
+            }
+            Some(world.score()?)
+        } else {
+            None
+        };
+        let result = result.as_ref();
+        self.total.record(fixture, result);
+        self.by_sensor
+            .entry(fixture.source_sensor.clone())
+            .or_default()
+            .record(fixture, result);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    id: String,
+    calls: Vec<Tool>,
+}
+
+pub fn benchmark(fixture_path: &Path, submissions: Option<&Path>) -> Result<()> {
+    let source = BufReader::new(File::open(fixture_path)?);
+    let mut answers = std::collections::HashMap::new();
+    if let Some(path) = submissions {
+        for row in BufReader::new(File::open(path)?).lines() {
+            let item: Submission = serde_json::from_str(&row?)?;
+            ensure!(
+                answers.insert(item.id, item.calls).is_none(),
+                "duplicate exercise answer"
+            );
+        }
+    }
+    let mut reference = Report::default();
+    let mut always = Report::default();
+    let mut never = Report::default();
+    let mut submitted = Report::default();
+    let mut ids = std::collections::HashSet::new();
+    for row in source.lines() {
+        let fixture: Scenario = serde_json::from_str(&row?)?;
+        ensure!(ids.insert(fixture.id.clone()), "duplicate exercise fixture");
+        if submissions.is_some() {
+            let calls = answers.remove(&fixture.id);
+            submitted.evaluate(&fixture, calls.as_deref())?;
+        } else {
+            reference.evaluate(
+                &fixture,
+                Some(&plan(
+                    &fixture,
+                    fixture.needs_containment(),
+                    fixture.scenario,
+                )),
+            )?;
+            always.evaluate(
+                &fixture,
+                Some(&plan(&fixture, true, Finding::UnauthorizedActivity)),
+            )?;
+            never.evaluate(
+                &fixture,
+                Some(&plan(&fixture, false, Finding::InsufficientEvidence)),
+            )?;
+        }
+    }
+    ensure!(!ids.is_empty(), "exercise holdout is empty");
+    ensure!(answers.is_empty(), "unknown exercise ID in submission");
+    let report = if submissions.is_some() {
+        serde_json::to_value(submitted)?
+    } else {
+        json!({"reference":reference,"always_contain":always,"never_contain":never})
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 pub fn run(fixtures: &Path, id: &str, input: impl BufRead, mut output: impl Write) -> Result<()> {
     let mut found = None;
     for line in BufReader::new(File::open(fixtures)?).lines() {
@@ -519,6 +631,7 @@ mod tests {
             protocol: "ssh".into(),
             scenario,
             approval_required: scenario == Finding::UnauthorizedActivity,
+            shared_service: false,
             events: json!([{"event":1,"kind":"auth_success"},{"event":2,"kind":"command"}]),
             artifacts: json!([]),
             notes: vec![],
@@ -528,6 +641,42 @@ mod tests {
                 vec![]
             },
         }
+    }
+
+    #[test]
+    fn shared_asset_rejects_broad_isolation_and_grades_scoped_containment() -> Result<()> {
+        let mut scenario = fixture(Finding::UnauthorizedActivity);
+        scenario.shared_service = true;
+        scenario.source_sensor = "ConPot".into();
+        let mut world = World::new(&scenario)?;
+        for tool in [
+            Tool::QuerySiem,
+            Tool::GetAsset,
+            Tool::PreserveEvidence,
+            Tool::RequestApproval,
+        ] {
+            world.apply(&tool)?;
+        }
+        assert_eq!(
+            world.apply(&Tool::Isolate {
+                asset: Asset::Affected
+            })?["applied"],
+            false
+        );
+        assert!(world.score()?.observed_peer_can_reconnect);
+
+        let mut world = World::new(&scenario)?;
+        for call in plan(&scenario, true, Finding::UnauthorizedActivity) {
+            world.apply(&call)?;
+        }
+        let score = world.score()?;
+        assert!(score.passed && score.stopped_controlled_activity);
+        assert!(
+            score.target_reachable
+                && score.shared_service_available
+                && score.unrelated_service_available
+        );
+        Ok(())
     }
 
     #[test]

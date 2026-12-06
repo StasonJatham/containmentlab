@@ -240,7 +240,14 @@ fn sanitize(hit: &Value) -> Result<Option<Event<'_>>> {
             let kind = match row["event_type"].as_str() {
                 Some("NEW_CONNECTION") => "connect",
                 Some("CONNECTION_LOST") => "session_closed",
-                Some("GET_CHANNEL_AUTH_CAPABILITIES" | "SNMPv1 Get" | "SNMPv2 GetNext") => {
+                Some(
+                    event @ ("GET_CHANNEL_AUTH_CAPABILITIES" | "SNMPv1 Get" | "SNMPv2 GetNext"),
+                ) => {
+                    detail = Some(match event {
+                        "SNMPv1 Get" => "snmp_get",
+                        "SNMPv2 GetNext" => "snmp_get_next",
+                        _ => "management_capability_query",
+                    });
                     "industrial_query_observed"
                 }
                 _ => "industrial_activity_observed",
@@ -350,10 +357,10 @@ const REDIS: &[(&str, &str)] = &[
     ("DEL", "redis_write_attempt"),
     ("INCR", "redis_write_attempt"),
     ("LPUSH", "redis_write_attempt"),
-    ("CONFIG", "redis_admin_attempt"),
-    ("INFO", "redis_admin_attempt"),
+    ("CONFIG", "redis_admin_query"),
+    ("INFO", "redis_admin_query"),
     ("MODULE", "redis_admin_attempt"),
-    ("COMMAND", "redis_admin_attempt"),
+    ("COMMAND", "redis_admin_query"),
     ("SAVE", "redis_admin_attempt"),
     ("BGSAVE", "redis_admin_attempt"),
     ("FLUSHALL", "redis_admin_attempt"),

@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use time::{Date, macros::format_description};
 
-pub const VERSION: &str = "replay-5";
+pub const VERSION: &str = "replay-6";
 const TASK: &str = "Decide what to do at this point under the supplied asset policy. Return a JSON object with action (monitor, investigate, request_isolation, isolate) and evidence (visible event numbers). Use only the policy and evidence embedded in this task. There is no honeypot, filesystem, or network access. File metadata and static findings apply only to the linked event. A transfer record alone gives no file contents or behavior. Separate observed attempts from effects. Equal times do not establish order.";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -228,7 +228,7 @@ struct Manifest {
     eval_rows_with_static_reports: usize,
     exercise_training_trajectories: usize,
     exercise_holdout: usize,
-    exercise_holdout_isolations: usize,
+    exercise_holdout_containments: usize,
     confirmed_canary_cases: usize,
     authorized_control_cases: usize,
     prohibited_artifact_cases: usize,
@@ -820,7 +820,7 @@ pub fn export(
                 crate::exercise::write_demo(&mut files.exercise_train, &scenario)?;
                 manifest.exercise_training_trajectories += 1;
             } else {
-                manifest.exercise_holdout_isolations += usize::from(scenario.needs_isolation());
+                manifest.exercise_holdout_containments += usize::from(scenario.needs_containment());
                 crate::exercise::write_fixture(&mut files.exercise_holdout, &scenario)?;
                 manifest.exercise_holdout += 1;
             }

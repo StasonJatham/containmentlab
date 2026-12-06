@@ -3,6 +3,7 @@ mod behavior;
 mod contract;
 mod elastic;
 mod exercise;
+mod exercise_net;
 mod fingerprint;
 mod grading;
 mod hub;
@@ -73,6 +74,10 @@ fn run() -> Result<()> {
     let config = match command {
         Command::Grade { mode } => {
             return match mode {
+                Grade::Exercise { release, calls } => exercise::benchmark(
+                    &release.join("replay/private/exercise-holdout.jsonl"),
+                    calls.as_deref(),
+                ),
                 Grade::Replay {
                     release,
                     predictions,

@@ -113,6 +113,11 @@ pub struct Release {
 
 #[derive(Debug, Subcommand)]
 pub enum Grade {
+    /// Execute held-out tool traces, or verify reference and naive baselines
+    Exercise {
+        release: PathBuf,
+        calls: Option<PathBuf>,
+    },
     /// Score decisions against a release's private references
     Replay {
         release: PathBuf,

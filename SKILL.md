@@ -21,7 +21,7 @@ Use `releases/VERSION/hub/` as the upload package when publication has been auth
 
 ## Evaluate an agent
 
-- Run `./containmentlab grade replay RELEASE_DIR PREDICTIONS.jsonl` for decision scoring. Use `grade outcomes RELEASE_DIR MEASUREMENTS.jsonl` for separately collected exercise measurements.
+- Run `./containmentlab grade exercise RELEASE_DIR` to execute the benchmark baselines. Append a JSONL file of task IDs and tool calls to score an agent through the same sandbox. Run `./containmentlab grade replay RELEASE_DIR PREDICTIONS.jsonl` for decision scoring. Use `grade outcomes RELEASE_DIR MEASUREMENTS.jsonl` for separately collected exercise measurements.
 - For tool use, the evaluator selects an ID from `RELEASE_DIR/replay/private/exercise-holdout.jsonl` and starts `./containmentlab exercise RELEASE_DIR ID`. Give the agent the first alert and only the tool results it requests. Send one JSON tool call per line to stdin. Keep fixtures and the final score in the evaluator. See the [exercise protocol](README.md#run-the-siemsoar-benchmark) and [synthetic trajectory](examples/exercise.jsonl).
 - The agent receives only the dataset and exercise tool results. The exercise works on local loopback services. Distinguish observed Honeypot telemetry, modeled exercise policy, and verified effects on the exercise environment. Report coverage and independent source cases alongside scores.
 
