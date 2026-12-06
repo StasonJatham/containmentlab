@@ -16,5 +16,8 @@
 *.pcapng
 *.log
 *.jsonl
+*.jsonl.gz
+*.jsonl.zst
+*.parquet
 !/examples/*.jsonl
 .DS_Store

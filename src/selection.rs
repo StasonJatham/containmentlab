@@ -34,6 +34,41 @@ struct ShapeCache {
 const MAX_PATTERN_EVENTS: usize = 48;
 const MAX_PATTERN_KEYS: usize = 1024;
 const MAX_PATTERN_BYTES: usize = 4096;
+const MAX_CASE_EVENTS: usize = 2048;
+const CASE_PREFIX_EVENTS: usize = 1536;
+
+#[derive(Default)]
+struct SessionSample {
+    events: Vec<Event>,
+    tail_cursor: usize,
+    truncated: bool,
+}
+
+impl SessionSample {
+    fn push(&mut self, event: Event) {
+        if self.events.len() < MAX_CASE_EVENTS {
+            self.events.push(event);
+        } else {
+            self.truncated = true;
+            self.events[CASE_PREFIX_EVENTS + self.tail_cursor] = event;
+            self.tail_cursor = (self.tail_cursor + 1) % (MAX_CASE_EVENTS - CASE_PREFIX_EVENTS);
+        }
+    }
+
+    fn ordered(&mut self) -> &[Event] {
+        if self.truncated {
+            self.events[CASE_PREFIX_EVENTS..].rotate_left(self.tail_cursor);
+            self.tail_cursor = 0;
+        }
+        &self.events
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.tail_cursor = 0;
+        self.truncated = false;
+    }
+}
 
 impl ShapeCache {
     fn prepare_key(&mut self, events: &[Event]) -> Result<bool> {
@@ -148,19 +183,19 @@ pub fn select(
         let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} {from}"))?;
         let mut cursor = stmt.query([])?;
         let mut gid = String::new();
-        let mut events = Vec::new();
+        let mut events = SessionSample::default();
         let mut shapes = ShapeCache::default();
         while let Some(row) = cursor.next()? {
             let id: &str = row.get_ref(0)?.as_str()?;
             if id != gid {
-                index_group(&tx, &mut shapes, &gid, &events, lower, upper)?;
+                index_group(&tx, &mut shapes, &gid, events.ordered(), lower, upper)?;
                 events.clear();
                 gid.clear();
                 gid.push_str(id);
             }
             events.push(event(row)?);
         }
-        index_group(&tx, &mut shapes, &gid, &events, lower, upper)?;
+        index_group(&tx, &mut shapes, &gid, events.ordered(), lower, upper)?;
     }
     if incremental.is_none() {
         tx.execute_batch(include_str!("selection_index.sql"))?;
@@ -237,10 +272,13 @@ pub fn select(
         else {
             continue;
         };
-        let events = session
-            .query_map([&gid], event)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let case = group_case(&gid, &events).context("index points to an invalid session")?;
+        let mut events = SessionSample::default();
+        for item in session.query_map([&gid], event)? {
+            events.push(item?);
+        }
+        let mut case =
+            group_case(&gid, events.ordered()).context("index points to an invalid session")?;
+        case.context.truncated = events.truncated;
         ensure!(
             case.family == family && case.variant == row.get::<_, String>(2)?,
             "stale session index"
@@ -257,6 +295,38 @@ pub fn select(
 mod tests {
     use super::*;
     use crate::behavior::encode;
+
+    #[test]
+    fn long_sessions_retain_novel_late_observations_in_a_bounded_sample() -> Result<()> {
+        let mut sample = SessionSample::default();
+        let total = MAX_CASE_EVENTS + 80;
+        for at in 0..total {
+            sample.push(Event {
+                observed: i64::try_from(at)?,
+                sensor: "Cowrie".into(),
+                proto: "ssh".into(),
+                kind: if at + 1 == total {
+                    "unclassified"
+                } else {
+                    "auth_failed"
+                }
+                .into(),
+                detail: None,
+                status: None,
+            });
+        }
+        let ordered = sample.ordered();
+        assert_eq!(ordered.len(), MAX_CASE_EVENTS);
+        assert_eq!(ordered[0].observed, 0);
+        assert_eq!(
+            ordered[CASE_PREFIX_EVENTS].observed,
+            i64::try_from(CASE_PREFIX_EVENTS + 80)?
+        );
+        let case = group_case("bound", ordered)?;
+        assert!(case.tags.iter().any(|tag| tag == "unclassified"));
+        assert!(sample.truncated);
+        Ok(())
+    }
 
     fn snapshot(selection: Selection) -> Result<(BTreeMap<String, i64>, Vec<String>)> {
         let mut rows = Vec::new();

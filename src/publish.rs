@@ -1,6 +1,6 @@
 //! Durable split assignment, cumulative curation, auditing and atomic publication.
 use crate::contract::{CaseCount, Label, Manifest, Metadata, Split, SplitValues, check_record};
-use crate::storage::setting;
+use crate::storage::{setting, sync_output};
 use crate::{
     behavior::{Shingle, encode},
     options::{Options, project_root},
@@ -18,12 +18,14 @@ use time::{OffsetDateTime, macros::format_description};
 type Counts = BTreeMap<(String, String, String), i64>;
 type Coverage = BTreeMap<String, BTreeMap<String, usize>>;
 type GramSet = BTreeSet<Shingle>;
-const FILES: [&str; 5] = [
+const FILES: [&str; 7] = [
     "train.jsonl",
     "eval.jsonl",
     "manifest.json",
     "README.md",
     "schema.json",
+    crate::evidence::FILE,
+    crate::evidence::COVERAGE_FILE,
 ];
 
 #[derive(Default)]
@@ -156,6 +158,8 @@ fn curate(db: &mut Connection, dir: &Path, o: &Options, water: i64) -> Result<Ma
             let split: String = r.get(3)?;
             let i = usize::from(split == "eval");
             let line = r.get_ref(7)?.as_str()?;
+            let id = r.get_ref(2)?.as_str()?;
+            crate::evidence::backfill_archived_case(&tx, o.eval_percent, id)?;
             // These rows are fully audited once the candidate snapshot has been written.
             #[derive(serde::Deserialize)]
             struct RetainedRow {
@@ -166,7 +170,7 @@ fn curate(db: &mut Connection, dir: &Path, o: &Options, water: i64) -> Result<Ma
             if sh.len() >= 3 {
                 grams.entry(r.get(5)?).or_default().insert(&sh);
             }
-            ids.insert(r.get::<_, String>(2)?);
+            ids.insert(id.to_owned());
             variants.entry(r.get(0)?).or_default().insert(r.get(1)?);
             bump(
                 &mut counts,
@@ -252,6 +256,7 @@ fn curate(db: &mut Connection, dir: &Path, o: &Options, water: i64) -> Result<Ma
                     line
                 ],
             )?;
+            crate::evidence::archive(&tx, o.eval_percent, &case.id)?;
             writeln!(files[i], "{line}")?;
             ids.insert(case.id.clone());
             kept.insert(case.variant.clone());
@@ -270,6 +275,7 @@ fn curate(db: &mut Connection, dir: &Path, o: &Options, water: i64) -> Result<Ma
         f.flush()?;
     }
     ensure!(audit(dir)? == totals, "serialized case totals differ");
+    crate::evidence::write_snapshot(&tx, o.eval_percent, dir)?;
     let missing = |split: &str| {
         [
             Label::AuthenticationOnly,
@@ -416,10 +422,16 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
     );
     let prefix = format!(".clean-{owner}-");
     let staging = format!(".export-{owner}-");
-    clear_abandoned_stages(base, &staging)?;
+    if let Err(error) = clear_abandoned_stages(base, &staging) {
+        o.log(
+            "WARN",
+            &format!("staged snapshot cleanup deferred: {error:#}"),
+        );
+    }
     let base_id =
         crate::fingerprint::sha256(fs::canonicalize(base)?.as_os_str().as_encoded_bytes());
     let profile_key = format!("publish_profile_{base_id}");
+    let bootstrap = setting(db, "bootstrap_complete")?;
     let profile = |name: &Path| {
         serde_json::to_string(&(
             name,
@@ -428,6 +440,7 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
             o.session_grace,
             o.baseline_limit,
             o.case_limit,
+            &bootstrap,
         ))
     };
     let current = base.join("current");
@@ -438,14 +451,24 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
             "current belongs to a different cache"
         );
         if watch && FILES.iter().all(|name| current.join(name).is_file()) {
-            let prior: Manifest = serde_json::from_reader(File::open(current.join(FILES[2]))?)?;
-            let old = prior.source_watermark;
-            if old.get(..10) == timestamp(water)?.get(..10)
-                && prior.eval_percent == o.eval_percent
-                && setting(db, &profile_key)?.as_deref() == Some(&profile(&generation)?)
-            {
-                o.log("CACHED", &current.display().to_string());
-                return Ok(());
+            let prior: Result<Manifest> = File::open(current.join(FILES[2]))
+                .map_err(anyhow::Error::from)
+                .and_then(|file| serde_json::from_reader(file).map_err(Into::into));
+            match prior {
+                Ok(prior)
+                    if prior.source_watermark == timestamp(water)?
+                        && prior.eval_percent == o.eval_percent
+                        && setting(db, &profile_key)?.as_deref()
+                            == Some(&profile(&generation)?) =>
+                {
+                    o.log("CACHED", &current.display().to_string());
+                    return Ok(());
+                }
+                Err(error) => o.log(
+                    "WARN",
+                    &format!("rebuilding unreadable snapshot manifest: {error}"),
+                ),
+                Ok(_) => {}
             }
         }
     }
@@ -454,13 +477,17 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
     let result = curate(db, stage.path(), o, water)?;
     let name = format!("{prefix}{}", nonce(db)?);
     let target = base.join(&name);
-    fs::rename(stage.path(), &target)?;
+    sync_output(stage.path()).context("flush staged snapshot")?;
+    fs::rename(stage.path(), &target).context("install verified snapshot")?;
     let link = base.join(format!("{prefix}next"));
     if link.is_symlink() {
         fs::remove_file(&link)?;
     }
     symlink(&name, &link)?;
-    fs::rename(link, &current)?;
+    fs::rename(link, &current).context("switch current snapshot")?;
+    publication_lock
+        .sync_all()
+        .context("flush snapshot directory")?;
     if let Some(dest) = named {
         let parent = dest
             .parent()
@@ -473,35 +500,21 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
                 .as_encoded_bytes(),
         );
         let copy_staging = format!(".export-{owner}-{dest_id}-");
-        clear_abandoned_stages(parent, &copy_staging)?;
+        if let Err(error) = clear_abandoned_stages(parent, &copy_staging) {
+            o.log(
+                "WARN",
+                &format!("staged output cleanup deferred: {error:#}"),
+            );
+        }
         let tmp = new_stage(db, parent, &copy_staging)?;
         for f in FILES {
             fs::copy(target.join(f), tmp.path().join(f))?;
         }
-        fs::rename(tmp.path(), dest)?;
-    }
-    for entry in fs::read_dir(base)? {
-        let entry = entry?;
-        if entry.path() == target
-            || !entry.file_type()?.is_dir()
-            || !owned_generation(Path::new(&entry.file_name()), &prefix)
-        {
-            continue;
-        }
-        let mut files = fs::read_dir(entry.path())?
-            .map(|e| e.map(|v| v.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        files.sort();
-        let mut expected = FILES.map(std::ffi::OsString::from);
-        expected.sort();
-        if files == expected
-            || (files.len() == 4
-                && FILES[..4]
-                    .iter()
-                    .all(|f| files.contains(&std::ffi::OsString::from(f))))
-        {
-            fs::remove_dir_all(entry.path())?;
-        }
+        sync_output(tmp.path()).context("flush staged named output")?;
+        fs::rename(tmp.path(), dest).context("install named output")?;
+        File::open(parent)?
+            .sync_all()
+            .context("flush named output directory")?;
     }
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES(?,?),(?,?)",
@@ -512,6 +525,9 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
             profile(Path::new(&name))?
         ],
     )?;
+    if let Err(error) = prune_generations(base, &target, &prefix) {
+        o.log("WARN", &format!("old snapshot cleanup deferred: {error:#}"));
+    }
     o.log(
         "READY",
         &format!(
@@ -520,6 +536,34 @@ pub fn build(db: &mut Connection, o: &Options, watch: bool) -> Result<()> {
         ),
     );
     o.log("DATASET", &named.unwrap_or(&current).display().to_string());
+    Ok(())
+}
+
+fn prune_generations(base: &Path, target: &Path, prefix: &str) -> Result<()> {
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if entry.path() == target
+            || !entry.file_type()?.is_dir()
+            || !owned_generation(Path::new(&entry.file_name()), prefix)
+        {
+            continue;
+        }
+        let mut files = fs::read_dir(entry.path())?
+            .map(|e| e.map(|v| v.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        files.sort();
+        let mut expected = FILES.map(std::ffi::OsString::from);
+        expected.sort();
+        if files == expected
+            || ((4..FILES.len()).contains(&files.len())
+                && FILES[..4]
+                    .iter()
+                    .all(|f| files.contains(&std::ffi::OsString::from(f)))
+                && files.iter().all(|f| expected.contains(f)))
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
     Ok(())
 }
 
@@ -574,6 +618,18 @@ mod snapshot_tests {
             assert_ne!(active, refreshed);
             active = refreshed;
         }
+        db.execute(
+            "UPDATE settings SET value='200001' WHERE key='watermark'",
+            [],
+        )?;
+        build(db, &o, true)?;
+        let next = fs::read_link(&current)?;
+        assert_ne!(active, next);
+        fs::write(current.join(FILES[2]), "interrupted manifest")?;
+        build(db, &o, true)?;
+        assert_ne!(next, fs::read_link(&current)?);
+        let result: Manifest = serde_json::from_reader(File::open(current.join(FILES[2]))?)?;
+        assert_eq!(result.source_watermark, timestamp(200001)?);
         Ok(())
     }
 }

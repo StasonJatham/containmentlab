@@ -5,24 +5,26 @@ description: Use ContainmentLab to collect T-Pot telemetry through SSH, build lo
 
 # ContainmentLab
 
-Work from the repository root. Read [AGENTS.md](AGENTS.md) before editing the project. Check the command-specific help if you need additional options. The launcher builds the locked Rust binary from source. See the [build instructions](README.md#build-from-source) for local dependencies.
+Work from the repository root. Read [AGENTS.md](AGENTS.md) before editing the project. Check the command-specific help if you need additional options. The launcher builds the locked Rust binary from source. See the [build instructions](README.md#1-build-from-source) for local dependencies.
 
 ## Collect or rebuild
 
 - For an authorized live collection, use the existing SSH alias and pinned host key. Populate the ignored `.env` from [.env.example](.env.example). Set `TPOT_SSH_HOST`, `TPOT_ELASTIC_HOST`, `TPOT_ELASTIC_PORT`, and `TPOT_INDEX_PATTERN` for the deployment. Keep the Elasticsearch endpoint on the server's loopback interface. The collector uses the server's existing curl through SSH. It requires no additional process on T-Pot.
-- Run `./containmentlab --headless` to collect, export, and expire old cached events. Use `sync` for collection alone or `export` to rebuild from the local cache offline. Use a separate `--state` directory for a different source or backfill. The existing cache owns its source identity and split assignments.
+- Run `./containmentlab --headless` for the first import and incremental updates. A fresh cache scans all retained supported events unless a lookback limit is set. Subsequent runs resume from the saved checkpoint and deduplicate late-arrival overlap. Use `run` for a historical archive so the tool curates evidence before evicting old cache rows. Use `sync` for collection alone or `export` for an offline rebuild. Use a separate `--state` for a different source.
+- To backfill the new evidence projection, clear `TPOT_LOOKBACK` and run `./containmentlab run --state data/evidence-v1 --out snapshots/evidence-v1`. Its checkpoint scope requires a fresh state. Review the coverage and recovery of that generation before switching your scheduled collector. Backfill coverage starts within Elasticsearch retention.
 - Verify that the export logged a ready snapshot. Check its `manifest.json` for the watermark, split counts, and coverage gaps before reporting results.
 
 ## Build a local release
 
-Run `./containmentlab release VERSION`. Use a new version and keep the same release-series directory to retain the UTC holdout cutoff. Use `--snapshot PATH` to select a frozen source snapshot and pin the release when comparing scores. Set any approved artifact inventory or reviewed case files through the optional evidence settings in `.env`. Missing files remain missing evidence.
+Run `./containmentlab release VERSION`. Use a new version and keep the same release-series directory to retain its holdout. Set `TPOT_EVAL_SNAPSHOT` to a frozen evaluation snapshot to let fresh training cases qualify before or after its UTC window, with identity, behavior, and artifact overlap checks. Use a newer holdout when testing generalization to future activity. Missing evidence remains explicit.
 
-Use `releases/VERSION/hub/` as the upload package when publication has been authorized. Keep `releases/VERSION/replay/private/` with the evaluator. A package without approved license metadata and text is a local review draft. Keep `.env`, the local cache, raw captures, and private evaluation material out of Git and public dataset packages. See [release preparation](README.md#prepare-a-hugging-face-release).
+Use `releases/VERSION/hub/` as the upload package when publication has been authorized. Review typed evidence coverage in its manifest. The `observed_evidence` configuration contains training cases with available evidence. Searchable releases keep held-out timelines and decision prompts with the evaluator. A package without approved license metadata and text is a local review draft. Keep `.env`, the local cache, raw captures, and private evaluation material out of Git and public dataset packages. See [release preparation](README.md#prepare-a-hugging-face-release).
 
 ## Evaluate an agent
 
 - Run `./containmentlab grade exercise RELEASE_DIR` to execute the benchmark baselines. Append a JSONL file of task IDs and tool calls to score an agent through the same sandbox. Run `./containmentlab grade replay RELEASE_DIR PREDICTIONS.jsonl` for decision scoring. Use `grade outcomes RELEASE_DIR MEASUREMENTS.jsonl` for separately collected exercise measurements.
-- For tool use, the evaluator selects an ID from `RELEASE_DIR/replay/private/exercise-holdout.jsonl` and starts `./containmentlab exercise RELEASE_DIR ID`. Give the agent the first alert and only the tool results it requests. Send one JSON tool call per line to stdin. Keep fixtures and the final score in the evaluator. See the [exercise protocol](README.md#run-the-siemsoar-benchmark) and [synthetic trajectory](examples/exercise.jsonl).
-- The agent receives only the dataset and exercise tool results. The exercise works on local loopback services. Distinguish observed Honeypot telemetry, modeled exercise policy, and verified effects on the exercise environment. Report coverage and independent source cases alongside scores.
+- For tool use, the evaluator selects an ID from `RELEASE_DIR/replay/private/exercise-holdout.jsonl` and starts `./containmentlab exercise RELEASE_DIR ID`. Give the agent the first alert and only the tool results it requests. Send one JSON tool call per line to stdin. Keep fixtures and the final score in the evaluator. See the [exercise protocol](README.md#run-the-siemsoar-benchmark).
+- Use `query_siem` with a filter, for example `{"tool":"query_siem","filter":{"entity":"affected","limit":8}}`. Pass a returned `next_cursor` back as `cursor` to fetch the next page. Use `advance_replay` to move to later evidence and cite returned event IDs when closing the case. The replay clock follows event time. Report timing in replay time or tool turns, and report real probe measurements separately.
+- The agent receives only the dataset and exercise tool results. The exercise works on local loopback services. Distinguish observed honeypot telemetry, modeled exercise policy, and verified effects on the exercise environment. Report coverage and independent source cases alongside scores.
 
 For Rust changes, run `./check`. The [synthetic examples](examples/README.md) can be shared as demonstrations.

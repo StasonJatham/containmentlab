@@ -1,7 +1,7 @@
 //! Own the SQLite connection and its single-writer lease for an entire cycle.
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -24,6 +24,21 @@ pub(crate) fn initialize_schema(db: &Connection) -> Result<()> {
         include_str!("schema.sql"),
         include_str!("selection_index.sql")
     ))?;
+    Ok(())
+}
+
+/// Flush a staged output before its rename, including the directory entries.
+pub(crate) fn sync_output(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            sync_output(&path)?;
+        } else {
+            File::open(&path)?.sync_all()?;
+        }
+    }
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -54,9 +69,11 @@ impl Store {
         let mut db = Connection::open(db_path)?;
         db.busy_timeout(Duration::from_secs(15))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
-            version <= 1,
+            version <= 2,
             "cache schema {version} requires a newer release"
         );
         if version == 0 {
@@ -75,6 +92,12 @@ impl Store {
             tx.pragma_update(None, "user_version", 1)?;
             tx.commit()?;
         }
+        if version < 2 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("evidence_tables.sql"))?;
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
         Ok(Self { db, _lease: lock })
     }
 }
@@ -87,7 +110,11 @@ pub fn expire(db: &mut Connection, floor: i64) -> Result<usize> {
     let mut expired = 0;
     loop {
         let deleted = db.execute(
-            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE observed < ? ORDER BY observed LIMIT 512)",
+            "DELETE FROM events WHERE id IN (
+                SELECT e.id FROM events e WHERE e.observed < ?1 AND NOT EXISTS (
+                    SELECT 1 FROM events later WHERE later.group_id=e.group_id AND later.observed>=?1
+                ) ORDER BY e.observed LIMIT 512
+            )",
             [cutoff],
         )?;
         expired += deleted;
@@ -114,4 +141,29 @@ pub fn expire(db: &mut Connection, floor: i64) -> Result<usize> {
         }
     }
     Ok(expired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiration_keeps_earlier_evidence_from_sessions_that_cross_the_cutoff() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize_schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO events VALUES
+             ('a','closed',1000,0,'Cowrie','ssh','connect',NULL,NULL),
+             ('b','spanning',1000,0,'Cowrie','ssh','connect',NULL,NULL),
+             ('c','spanning',3000,1,'Cowrie','ssh','auth_success',NULL,NULL);",
+        )?;
+        assert_eq!(expire(&mut db, 2)?, 1);
+        let kept: i64 = db.query_row(
+            "SELECT count(*) FROM events WHERE group_id='spanning'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kept, 2);
+        Ok(())
+    }
 }

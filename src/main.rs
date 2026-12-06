@@ -2,6 +2,7 @@
 mod behavior;
 mod contract;
 mod elastic;
+mod evidence;
 mod exercise;
 mod exercise_net;
 mod fingerprint;
@@ -27,16 +28,19 @@ use clap::Parser;
 use options::{Cli, Collect, Command, Config, Fetch, Grade, Job, Options};
 use time::OffsetDateTime;
 
-fn cycle(args: &Options) -> Result<()> {
-    let mut store = storage::Store::open(&args.state)?;
-    let db = &mut store.db;
-    let floor = OffsetDateTime::now_utc().unix_timestamp() - args.retention_days * 86400;
+fn reclaim_at(
+    db: &mut rusqlite::Connection,
+    args: &Options,
+    watermark: i64,
+    cutoff: i64,
+) -> Result<()> {
+    let floor = cutoff - args.retention_seconds;
     let stale: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE observed < ?)",
         [floor * 1000],
         |r| r.get(0),
     )?;
-    if stale && let Some(watermark) = storage::number(db, "watermark")? {
+    if stale {
         let clean_until =
             storage::number(db, &format!("clean_until_{}", args.eval_percent))?.unwrap_or_default();
         let mut published = clean_until;
@@ -46,7 +50,10 @@ fn cycle(args: &Options) -> Result<()> {
                 storage::number(db, "origin")?.context("missing origin in populated cache")?;
             let mut rescue = args.clone();
             rescue.out = None;
-            rescue.export_days = rescue.export_days.max((watermark - origin) / 86400 + 1);
+            let previous_cut = clean_until.max(origin);
+            rescue.export_days = rescue
+                .export_days
+                .max((watermark - previous_cut) / 86400 + 1);
             if watermark <= floor {
                 rescue.session_grace = 0;
             }
@@ -57,10 +64,41 @@ fn cycle(args: &Options) -> Result<()> {
             storage::expire(db, floor.min(published)).context("expire published cache rows")?;
         args.log("CLEAN", &format!("Expired {expired} cached events"));
     }
+    Ok(())
+}
+
+fn cycle(args: &Options) -> Result<()> {
+    let mut store = storage::Store::open(&args.state)?;
+    let db = &mut store.db;
+    if args.command != Job::Export {
+        source::ensure_projection(db)?;
+    }
+    if let Some(watermark) = storage::number(db, "watermark")? {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let status = storage::setting(db, "bootstrap_complete")?;
+        let historical = status.as_deref() == Some("0")
+            || (status.is_none() && args.lookback.is_none() && watermark < now - 86400);
+        let cutoff = if args.command == Job::Export || !historical {
+            now
+        } else {
+            watermark
+        };
+        // Offline exports can run after a long downtime and still preserve old cases.
+        reclaim_at(db, args, watermark, cutoff)?;
+    }
     if matches!(args.command, Job::Watch | Job::Sync | Job::Run) {
-        source::sync(db, args).context("sync Elasticsearch into local cache")?;
+        source::sync(db, args, |db, completed| {
+            if args.command != Job::Sync {
+                reclaim_at(db, args, completed, completed)?;
+            }
+            Ok(())
+        })
+        .context("sync Elasticsearch into local cache")?;
     }
     if args.command != Job::Sync {
+        if args.command != Job::Export && storage::number(db, "watermark")?.is_none() {
+            return Ok(());
+        }
         publish::build(db, args, args.command == Job::Watch)?;
     }
     Ok(())
@@ -74,10 +112,9 @@ fn run() -> Result<()> {
     let config = match command {
         Command::Grade { mode } => {
             return match mode {
-                Grade::Exercise { release, calls } => exercise::benchmark(
-                    &release.join("replay/private/exercise-holdout.jsonl"),
-                    calls.as_deref(),
-                ),
+                Grade::Exercise { release, calls } => {
+                    exercise::benchmark(&release::exercise_holdout(&release)?, calls.as_deref())
+                }
                 Grade::Replay {
                     release,
                     predictions,
@@ -102,7 +139,7 @@ fn run() -> Result<()> {
         }
         Command::Exercise { release, id } => {
             return exercise::run(
-                &release.join("replay/private/exercise-holdout.jsonl"),
+                &release::exercise_holdout(&release)?,
                 &id,
                 std::io::stdin().lock(),
                 std::io::stdout().lock(),
@@ -180,12 +217,12 @@ mod tests {
             index_pattern: "test-*".into(),
         });
         options.state = dir.path().to_owned();
-        options.retention_days = 1;
+        options.retention_seconds = 86400;
         let old = OffsetDateTime::now_utc().unix_timestamp() - 3 * 86400;
         let store = storage::Store::open(dir.path())?;
         // A conflicting target fails before any networking. The later page lacks a checkpoint.
-        store.db.execute("INSERT INTO settings VALUES ('sensor','different-host'),('origin',?),('watermark',?),('clean_until_20',?)",
-            rusqlite::params![old.to_string(), (old + 1).to_string(), (old + 1).to_string()])?;
+        store.db.execute("INSERT INTO settings VALUES ('sensor','different-host'),('origin',?),('watermark',?),('clean_until_20',?),('bootstrap_complete','1'),('source_projection',?)",
+            rusqlite::params![old.to_string(), (old + 1).to_string(), (old + 1).to_string(), source::PROJECTION])?;
         store.db.execute("INSERT INTO events VALUES ('old','old',?,0,'Cowrie','ssh','connect',NULL,NULL),('partial','partial',?,0,'Cowrie','ssh','connect',NULL,NULL)",
             rusqlite::params![old * 1000, (old + 2) * 1000])?;
         drop(store);

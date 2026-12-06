@@ -2,72 +2,106 @@
 
 # ContainmentLab
 
-Build incident-response training data and executable SIEM/SOAR exercises from T-Pot telemetry. The Rust CLI reads Elasticsearch over SSH, curates reproducible releases, and measures defensive actions against controlled local services. [Synthetic examples](examples/README.md) · [Agent skill](SKILL.md)
+Turn T-Pot telemetry into datasets for training and evaluating incident-response agents. ContainmentLab runs on your workstation, reads Elasticsearch through SSH, and builds local training data and executable SIEM/SOAR exercises. Your T-Pot needs no additional agent. [Example output](examples/README.md)
 
-## Build from source
+## Quickstart
 
-For a public GitHub checkout, use the bootstrap for your platform. It installs
-the local prerequisites, builds from source, and creates `.env` from the template.
+### 1. Build from source
 
-**macOS or Linux**
+On macOS ARM64 or Linux x86-64, open a terminal with Git. On Windows x86-64, run `wsl --install -d Ubuntu-26.04` in PowerShell, then open Ubuntu and use its terminal for the remaining steps.
+
+Use Git credentials with access to this repository. If you already have a checkout, start with the setup command from its root.
 
 ```sh
-bash -o pipefail -c "curl -fsSL --proto '=https' https://raw.githubusercontent.com/StasonJatham/containmentlab/main/scripts/setup.sh | sh"
+git clone https://github.com/StasonJatham/containmentlab.git
+cd containmentlab
+CONTAINMENTLAB_DIR="$PWD" sh scripts/setup.sh
 ```
 
-**Windows PowerShell** (uses WSL 2)
+Setup installs local dependencies, builds the Rust CLI, and creates `.env`. If macOS prompts for Command Line Tools, finish installing them and rerun setup.
 
-```powershell
-& ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/StasonJatham/containmentlab/main/scripts/setup.ps1).Content))
+### 2. Connect your T-Pot
+
+Use the T-Pot host that runs Elasticsearch. Add an alias to your local `~/.ssh/config` and replace the example values with your host, management SSH port, OS username, and key path. If your key has a passphrase, load it into your SSH agent before running the collector. [T-Pot SSH access](https://github.com/telekom-security/tpotce#ssh)
+
+```sshconfig
+Host my-tpot
+    HostName tpot.example.com
+    Port 64295
+    User your-os-user
+    IdentityFile ~/.ssh/your-key
 ```
 
-Complete any macOS Command Line Tools prompt or Windows restart, then rerun the
-same command. The default checkout is `~/Code/containmentlab`.
+Connect once with `ssh my-tpot` and verify the host-key fingerprint against a trusted source before accepting it. Then run this check from your workstation. It should list indices whose names start with `logstash-`.
 
-### Manual build
+```sh
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes my-tpot \
+  'curl -fsS --noproxy "*" "http://127.0.0.1:64298/_cat/indices/logstash-*?h=index"'
+```
 
-Install Rust 1.96 or newer with [rustup](https://rustup.rs/). Supported build environments:
+Set these values in ContainmentLab's `.env`. Change the loopback address, port, or index pattern if the check for your deployment uses different values. Keep Elasticsearch bound to loopback. [T-Pot Compose](https://github.com/telekom-security/tpotce/blob/master/docker-compose.yml) · [Logstash index configuration](https://github.com/telekom-security/tpotce/blob/master/docker/elk/logstash/dist/logstash.conf)
 
-| Platform | Prerequisites |
-| --- | --- |
-| macOS ARM64 | Run `xcode-select --install`, then `brew install sqlite pkgconf` and `export PKG_CONFIG_PATH="$(brew --prefix sqlite)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"`. |
-| Linux x86-64 | On Debian 13 or Ubuntu 26.04, run `sudo apt install build-essential pkg-config libsqlite3-dev openssh-client`. SQLite development files must be at least 3.45.3. |
-| Windows x86-64 | Install Ubuntu 26.04 in [WSL 2](https://ubuntu.com/wsl/docs/latest/howto/install-ubuntu-wsl2/). Install Rust and follow the Linux steps inside Ubuntu. |
+```dotenv
+TPOT_SSH_HOST=my-tpot
+TPOT_ELASTIC_HOST=127.0.0.1
+TPOT_ELASTIC_PORT=64298
+TPOT_INDEX_PATTERN=logstash-*
+```
 
-`./containmentlab` builds the locked release binary on first use and after source changes. To build explicitly, run `cargo build --release --locked`.
-
-## First run
-
-Edit `.env` (copy `.env.example` first if you built manually). Set `TPOT_SSH_HOST` to your SSH alias or `user@host` and check the Elasticsearch settings against your T-Pot deployment. Use OpenSSH's pinned host key and existing credentials.
+### 3. Collect and check the result
 
 ```sh
 ./containmentlab
+cat snapshots/current/manifest.json
+```
+
+The first run scans retained events supported by the collector. Later runs resume from the saved checkpoint and deduplicate late arrivals. Look for `READY` in the output and check the manifest for the source watermark and train/eval counts.
+
+When upgrading an existing collector to searchable evidence, start a fresh state directory for the new projection and checkpoint scope. Clear `TPOT_LOOKBACK` from your environment and `.env` to scan from the earliest retained evidence.
+
+```sh
+./containmentlab run --state data/evidence-v1 --out snapshots/evidence-v1
+```
+
+Review the new snapshot's `collection.json` coverage and verify recovery before switching your scheduled collector to the new state. Elasticsearch retention limits how much history the wider projection can recover.
+
+If SSH asks for a password, check your key and SSH agent. If the index check fails, verify the Elasticsearch binding and index names on your T-Pot. If collection reports `IDLE`, check whether Logstash has indexed eligible events.
+
+## Run regularly
+
+Schedule `/absolute/path/to/containmentlab/containmentlab --headless` from cron or a service under the same local account whose SSH access you verified. Keep the same state directory across runs. For another T-Pot, assign a separate `TPOT_STATE_DIR`. See [`.env.example`](.env.example) for settings and `./containmentlab --help` for commands.
+
+## Prepare a Hugging Face release
+
+```sh
 ./containmentlab release v0.1.0
 ```
 
-The first command collects, exports and expires old cache rows. The second builds a complete local release. Use `./containmentlab export` to rebuild from the cache offline, or `./containmentlab --headless` from cron. Options are listed under each command's `--help`. Advanced tuning stays in `.env`.
+Use `--snapshot snapshots/evidence-v1` to build from the named backfill. The Hub package uses gzip-compressed JSONL for decision rows, exercise trajectories, and typed observed evidence. Searchable releases keep held-out timelines and decision prompts in the local replay package. For publication, supply the approved **dataset** `--license-id` and `--license-file` and upload only `hub/`.
+
+## License
+
+The software is licensed under [Apache-2.0](LICENSE). Generated datasets require their own redistribution terms.
+
+## Citation
+
+Credit **StasonJatham** when using the data. Copy the versioned BibTeX citation from the generated dataset card. Use [CITATION.cff](CITATION.cff) when citing the software.
 
 ## Run the SIEM/SOAR benchmark
 
 ```sh
 ./containmentlab grade exercise releases/v0.1.0
-./containmentlab exercise releases/v0.1.0 HELD_OUT_ID
 ```
 
-The first command verifies the reference and naive baselines and reports results by source sensor. To score model behavior, append a JSONL file with one `{"id":"…","calls":[…]}` record per exercise. The grader executes the calls and computes the result from the sandbox state.
+The benchmark uses observed T-Pot telemetry and measures session termination and service availability in a local sandbox. See the [agent skill](SKILL.md) for running your own agent against the exercises.
 
-For an interactive evaluation, the evaluator reads IDs from `replay/private/exercise-holdout.jsonl`. Start the second command with an ID, give the agent only the alert and tool responses, and send one JSON tool call per line. Keep the fixture and final score outside the agent context.
+For custom play, take an exercise ID from `replay/private/exercise-holdout.jsonl` and run `./containmentlab exercise releases/v0.1.0 ID`. Connect the agent to stdin and stdout using one JSON object per line. Keep the evaluator score on stderr. A query such as `{"tool":"query_siem","filter":{"entity":"affected","limit":8}}` returns evidence visible at the current replay time. `advance_replay` advances the simulation. The `event_time_replay` clock follows observed timestamps. Source indexing and alert-delivery delays are unknown.
 
-Honeypot events supply observed evidence. Exercise policy supplies modeled authorization and asset context. Isolation stops an established loopback session and blocks reconnection. Scoped containment additionally checks that a legitimate session and fresh connections to the same service work. The grader also checks an unrelated service and the preserved evidence digest. These are measured exercise outcomes.
+<details>
+<summary>Manual build prerequisites</summary>
 
-## Prepare a Hugging Face release
+Install Rust 1.96 or later. On macOS ARM64, install Command Line Tools and run `brew install sqlite pkgconf`. Set `PKG_CONFIG_PATH` to `$(brew --prefix sqlite)/lib/pkgconfig`. On Linux x86-64 or Windows through WSL 2, use Debian 13 or Ubuntu 26.04 and install `build-essential pkg-config libsqlite3-dev openssh-client`. SQLite development files must be version 3.45.3 or later.
 
-`release VERSION` creates `releases/VERSION/hub/` for upload and `releases/VERSION/replay/private/` for evaluation. Versions are immutable. A series retains its UTC holdout cutoff. Pin an exact release for comparisons.
+From the checkout, run `cargo build --release --locked` and create `.env` from [`.env.example`](.env.example) if it does not exist.
 
-The Hub package includes clean JSONL training and test rows, tool trajectories, a card, schema and checksummed manifest. Use `--train-only` to keep test inputs private. Supply both `--license-id` and `--license-file` for an approved license. Until then the package is a draft. Upload only `hub/` after review.
-
-## Optional evidence and checks
-
-Use the paths in [.env.example](.env.example) to attach reviewed static file reports, verified case attestations or an approved artifact denylist. The Glutton catalog contains verified SHA-256 filenames and byte counts in TSV. [Replay inputs and validation](src/replay.rs) · [Measurement format](src/outcomes.rs)
-
-Use `./check` for formatting, Clippy, release tests and RustSec. Install the audit tool with `cargo install cargo-audit --version 0.23.0 --locked`.
+</details>

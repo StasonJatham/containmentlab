@@ -82,7 +82,7 @@ pub struct Fetch {
     /// Use a different local cache
     #[arg(long)]
     pub state: Option<PathBuf>,
-    /// Hours to fetch when initializing this cache
+    /// Limit the first import to this many hours
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..=MAX_DAYS * 24))]
     pub lookback: Option<i64>,
 }
@@ -152,11 +152,11 @@ pub struct Options {
     pub remote: Option<Remote>,
     pub state: PathBuf,
     pub out: Option<PathBuf>,
-    pub lookback: i64,
+    pub lookback: Option<i64>,
     pub delay: i64,
     pub overlap: i64,
     pub page_size: i64,
-    pub retention_days: i64,
+    pub retention_seconds: i64,
     pub interval: i64,
     pub export_days: i64,
     pub session_grace: i64,
@@ -252,7 +252,8 @@ impl Config {
     pub fn path(&self, name: &str) -> Option<PathBuf> {
         let path = env::var_os(name)
             .map(PathBuf::from)
-            .or_else(|| self.values.get(name).map(PathBuf::from))?;
+            .or_else(|| self.values.get(name).map(PathBuf::from))
+            .filter(|path| !path.as_os_str().is_empty())?;
         if let Ok(rest) = path.strip_prefix("~")
             && let Some(home) = env::var_os("HOME")
         {
@@ -348,13 +349,21 @@ impl Config {
             state: args.fetch.state.unwrap_or_else(|| self.state()),
             out: args.out,
             lookback: match args.fetch.lookback {
-                Some(hours) => hours,
-                None => self.number("TPOT_LOOKBACK", 6, 1, MAX_DAYS * 24)?,
+                Some(hours) => Some(hours),
+                None if self.value("TPOT_LOOKBACK").is_some() => {
+                    Some(self.number("TPOT_LOOKBACK", 0, 1, MAX_DAYS * 24)?)
+                }
+                None => None,
             },
             delay: self.number("TPOT_DELAY", 10, 0, MAX_DAYS * 1440)?,
             overlap: self.number("TPOT_OVERLAP", 45, 1, MAX_DAYS * 1440)?,
-            page_size: self.number("TPOT_PAGE_SIZE", 500, 1, 2000)?,
-            retention_days,
+            page_size: self.number("TPOT_PAGE_SIZE", 500, 1, 10_000)?,
+            retention_seconds: self.number(
+                "TPOT_RETENTION_HOURS",
+                retention_days * 24,
+                1,
+                MAX_DAYS * 24,
+            )? * 3600,
             interval: self.number("TPOT_INTERVAL", 900, 1, MAX_DAYS * 86400)?,
             export_days,
             session_grace: self.number("TPOT_SESSION_GRACE", 30, 1, MAX_DAYS * 1440)?,

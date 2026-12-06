@@ -41,7 +41,7 @@ fn rows(path: &Path) -> Result<BTreeMap<String, Value>> {
 }
 
 #[test]
-fn no_arguments_pinned_ssh_configuration_replay_and_grading() -> Result<()> {
+fn window_restarts_after_committed_pages() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     // Use a fake ssh executable so no network connection or production state is touched.
@@ -60,8 +60,16 @@ case "$last" in
   *--request*DELETE*) printf '{"succeeded":true}';;
   *keep_alive*) printf '{"id":"pit-1"}';;
   *_search*)
+    if [ -f "$TPOT_PROJECT_ROOT/fail-once" ]; then
+      /bin/rm "$TPOT_PROJECT_ROOT/fail-once"
+      printf '{}\n503'
+      exit 0
+    fi
     case "$body" in
-      *search_after*) printf '{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}';;
+      *epoch_millis*) /bin/cat "$TPOT_PROJECT_ROOT/oldest";;
+      *'"size":100,'*) /bin/cat "$TPOT_PROJECT_ROOT/auxiliary";;
+      *'"size":0,'*) /bin/cat "$TPOT_PROJECT_ROOT/excluded";;
+      *search_after*) /bin/cat "$TPOT_PROJECT_ROOT/partial-page";;
       *) /bin/cat "$TPOT_PROJECT_ROOT/page";;
     esac;;
   *) exit 2;;
@@ -70,39 +78,76 @@ printf '\n200'
 "#,
     )?;
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    // A prematurely terminated short result must never advance the durable cursor.
+    let observed = OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let at = observed.format(&Rfc3339)?;
+    let oldest_ms = i64::try_from(observed.unix_timestamp_nanos().div_euclid(1_000_000))?;
+    let oldest =
+        json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"sort":[oldest_ms]}]}});
+    fs::write(root.join("oldest"), oldest.to_string())?;
+    let auxiliary = json!({"timed_out":false,"_shards":{"failed":0},
+        "hits":{"total":{"value":0,"relation":"eq"},"hits":[]}
+    });
+    fs::write(root.join("auxiliary"), auxiliary.to_string())?;
+    let excluded = json!({"timed_out":false,"_shards":{"failed":0},
+        "hits":{"total":{"value":12,"relation":"eq"},"hits":[]}
+    });
+    fs::write(root.join("excluded"), excluded.to_string())?;
+    let first = json!({"_index":"tpot-test","_id":"evt-1","sort":[1],"_source":{
+        "@timestamp":at,"type":"Cowrie","session":"one","eventid":"cowrie.session.connect"
+    }});
+    let response = json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[first]}});
+    fs::write(root.join("page"), response.to_string())?;
+    // A terminated second page must leave the time cursor unchanged and the first page intact.
     let partial = json!({"timed_out":false,"terminated_early":true,"_shards":{"failed":0},"hits":{"hits":[]}});
-    fs::write(root.join("page"), partial.to_string())?;
-    let partial_state = root.join("partial-state");
+    fs::write(root.join("partial-page"), partial.to_string())?;
     let incomplete = run(root)
         .arg("sync")
-        .arg("--state")
-        .arg(&partial_state)
+        .env("TPOT_PAGE_SIZE", "1")
         .env("TPOT_SSH_HOST", "env-host")
         .env("PATH", root)
         .output()?;
     assert!(!incomplete.status.success());
     assert!(String::from_utf8_lossy(&incomplete.stderr).contains("incomplete Elasticsearch"));
-    let incomplete_cache = Connection::open(partial_state.join("events.sqlite3"))?;
+    let incomplete_cache = Connection::open(root.join("data/events.sqlite3"))?;
     let cursors: i64 = incomplete_cache.query_row(
         "SELECT COUNT(*) FROM settings WHERE key='watermark'",
         [],
         |row| row.get(0),
     )?;
     assert_eq!(cursors, 0);
+    let events: i64 =
+        incomplete_cache.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+    assert_eq!(events, 1);
+    let receipts: i64 =
+        incomplete_cache.query_row("SELECT COUNT(*) FROM source_windows", [], |row| row.get(0))?;
+    assert_eq!(receipts, 0);
+    let committed_id: String =
+        incomplete_cache.query_row("SELECT id FROM events", [], |row| row.get(0))?;
+    drop(incomplete_cache);
     fs::remove_file(root.join("ssh-args"))?;
-    let observed = OffsetDateTime::now_utc() - time::Duration::minutes(20);
-    let at = observed.format(&Rfc3339)?;
-    let page = json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"tpot-test","_id":"evt-1","sort":[1],"_source":{"@timestamp":at,"type":"Cowrie","session":"one","eventid":"cowrie.session.connect"}}]}});
+    let page = json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
+        first,
+        {"_index":"tpot-test","_id":"evt-bad","sort":[2],"_source":{"@timestamp":"untrusted-fault-marker","type":"Cowrie","session":"bad","eventid":"cowrie.session.connect"}},
+        {"_index":"tpot-test","sort":[3],"_source":{"@timestamp":at,"type":"Cowrie"}},
+        {"_index":"tpot-test","_id":"evt-4","sort":[4],"_source":{"@timestamp":at,"type":"Cowrie","session":"one","eventid":"cowrie.new_event"}}
+    ]}});
     fs::write(root.join("page"), page.to_string())?;
-    ok(run(root)
+    fs::write(root.join("fail-once"), "")?;
+    let recovered = run(root)
         .env("TPOT_SSH_HOST", "env-host")
         .env("PATH", root)
-        .output()?)?;
+        .output()?;
+    let diagnostics = String::from_utf8_lossy(&recovered.stderr);
+    assert!(diagnostics.contains("attempt 1/3 failed (Elasticsearch returned HTTP 503)"));
+    assert!(diagnostics.contains("skipped 1 malformed Elasticsearch records"));
+    assert!(diagnostics.contains("invalid event timestamp"));
+    assert!(diagnostics.contains("1 new events committed"));
+    assert!(!diagnostics.contains("untrusted-fault-marker"));
+    ok(recovered)?;
     let argv = fs::read_to_string(root.join("ssh-args"))?;
     assert_eq!(
         argv.lines().filter(|arg| arg.contains("/_search?")).count(),
-        1
+        4
     );
     assert!(argv.lines().any(|a| a == "env-host"));
     assert!(argv.contains("StrictHostKeyChecking=yes"));
@@ -115,6 +160,28 @@ printf '\n200'
             .any(|pair| pair == ["-p", "2222"])
     );
     assert!(argv.contains("curl"));
+    let db = Connection::open(root.join("data/events.sqlite3"))?;
+    let receipt: String =
+        db.query_row("SELECT receipt FROM source_windows", [], |row| row.get(0))?;
+    let receipt: Value = serde_json::from_str(&receipt)?;
+    assert_eq!(receipt["accepted_by_sensor"]["Cowrie"], 2);
+    assert_eq!(receipt["rejected_by_reason"]["invalid event timestamp"], 1);
+    assert_eq!(receipt["unidentified_hits"], 1);
+    assert_eq!(receipt["excluded_suricata"], 12);
+    assert_eq!(receipt["excluded_suricata_exact"], true);
+    assert_eq!(receipt["auxiliary_limited"], false);
+    assert_eq!(receipt["history_before_first_available_unverified"], true);
+    assert!(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE id=?1)",
+        [&committed_id],
+        |row| row.get::<_, bool>(0)
+    )?);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM source_rejections", [], |row| row
+            .get::<_, i64>(0))?,
+        1
+    );
+    drop(db);
     let current = root.join("snapshots/current");
     let before = rows(&current.join("eval.jsonl"))?;
     assert_eq!(before.len(), 1);
@@ -247,9 +314,14 @@ fn local_dataset_from_elasticsearch_over_ssh() -> Result<()> {
             "@timestamp":at,"type":"Cowrie","session":"abc","eventid":"cowrie.command.input","dest_port":22
         }}]);
         let responses = [
+            json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"sort":[OffsetDateTime::now_utc().unix_timestamp() * 1000 - 20 * 60 * 1000]}]}}),
             json!({"id":"pit-1"}),
             json!({"pit_id":"pit-2","timed_out":false,"_shards":{"failed":0},"hits":{"hits":hits}}),
             json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}),
+            json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"logstash-test","_id":"generic","sort":[2],"_source":{
+                "@timestamp":at,"type":"SyntheticSensor","eventid":"pii-marker-secret","protocol":"tcp"
+            }}],"total":{"value":1,"relation":"eq"}}}),
+            json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[],"total":{"value":0,"relation":"eq"}}}),
             json!({"succeeded":true}),
         ];
         for (i, response) in responses.iter().enumerate() {
@@ -258,7 +330,7 @@ fn local_dataset_from_elasticsearch_over_ssh() -> Result<()> {
             let mut reader = BufReader::new(&client);
             let mut line = String::new();
             reader.read_line(&mut line)?;
-            let method = if i == 3 { "DELETE" } else { "POST" };
+            let method = if i == 6 { "DELETE" } else { "POST" };
             ensure!(line.starts_with(method), "unexpected request method");
             let mut size = 0;
             loop {
@@ -275,7 +347,7 @@ fn local_dataset_from_elasticsearch_over_ssh() -> Result<()> {
             }
             let mut body = vec![0; size];
             reader.read_exact(&mut body)?;
-            if i == 2 {
+            if i == 3 {
                 let query: Value = serde_json::from_slice(&body)?;
                 ensure!(
                     query["search_after"] == json!([1]) && query["pit"]["id"] == "pit-2",
@@ -308,5 +380,66 @@ fn local_dataset_from_elasticsearch_over_ssh() -> Result<()> {
     let evaluation = fs::read_to_string(root.join("snapshots/current/eval.jsonl"))?;
     assert!(evaluation.contains("directory_listing"));
     assert!(!evaluation.contains("secret-path"));
+    assert!(!evaluation.contains("pii-marker-secret"));
+    let db = Connection::open(root.join("data/events.sqlite3"))?;
+    let sensor: String = db.query_row(
+        "SELECT sensor FROM events WHERE kind='unclassified'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(sensor.starts_with("tpot_") && !sensor.contains("SyntheticSensor"));
+    Ok(())
+}
+
+#[test]
+fn first_collection_discovers_history_and_resumes_without_duplicates() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let at = OffsetDateTime::now_utc().unix_timestamp() - 26 * 3600;
+    let date = OffsetDateTime::from_unix_timestamp(at)?.format(&Rfc3339)?;
+    let oldest = json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"sort":[(at * 1000).to_string()]}]}});
+    let hits = json!({"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
+        {"_index":"logstash-test","_id":"kept","sort":[1],"_source":{"@timestamp":date,"type":"Cowrie","session":"owned","eventid":"cowrie.session.connect"}}
+    ]}});
+    fs::write(root.join("oldest"), oldest.to_string())?;
+    fs::write(root.join("hits"), hits.to_string())?;
+    let ssh = root.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for last do :; done
+body=$(/bin/cat)
+case "$last" in
+  *--request*DELETE*) printf '{"succeeded":true}';;
+  *keep_alive*) printf '{"id":"pit-1"}';;
+  *_search*)
+    case "$body" in
+      *epoch_millis*) printf 'oldest\n' >> "$TPOT_PROJECT_ROOT/requests"; /bin/cat "$TPOT_PROJECT_ROOT/oldest";;
+      *'"size":100,'*|*'"size":0,'*) printf '{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[],"total":{"value":0,"relation":"eq"}}}';;
+      *search_after*) printf '{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}';;
+      *) /bin/cat "$TPOT_PROJECT_ROOT/hits";;
+    esac;;
+esac
+printf '\n200'
+"#,
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    for _ in 0..2 {
+        ok(run(root)
+            .arg("sync")
+            .env("TPOT_SSH_HOST", "test-target")
+            .env("TPOT_INDEX_PATTERN", "logstash-*")
+            .env("PATH", root)
+            .output()?)?;
+    }
+    assert_eq!(fs::read_to_string(root.join("requests"))?, "oldest\n");
+    let db = Connection::open(root.join("data/events.sqlite3"))?;
+    let origin: String =
+        db.query_row("SELECT value FROM settings WHERE key='origin'", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(origin, at.to_string());
+    let count: i64 = db.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
+    assert_eq!(count, 1);
     Ok(())
 }

@@ -1,8 +1,9 @@
 [package]
 name = "containmentlab"
-version = "0.2.1"
+version = "0.3.0"
 description = "Build incident-response datasets and SIEM/SOAR exercises from T-Pot over SSH"
 repository = "https://github.com/StasonJatham/containmentlab"
+license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -10,6 +11,7 @@ rust-version = "1.96"
 anyhow = "1"
 time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 clap = { version = "4", features = ["derive", "string"] }
+flate2 = { version = "1.1", default-features = false, features = ["miniz_oxide"] }
 rusqlite = "0.43"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

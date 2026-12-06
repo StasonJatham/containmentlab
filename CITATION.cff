@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use ContainmentLab, please cite this software. See the dataset card for the separate dataset citation."
+type: software
+title: "ContainmentLab"
+version: 0.3.0
+authors:
+  - name: "StasonJatham"
+repository-code: "https://github.com/StasonJatham/containmentlab"
+license: Apache-2.0

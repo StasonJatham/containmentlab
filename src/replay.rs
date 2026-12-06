@@ -1,5 +1,6 @@
 //! Produce a chronological release from a validated, immutable local snapshot.
 use crate::contract::{CheckedCase, Split, TimelineEvent, check_record};
+use crate::evidence::{self as observed, Sidecar};
 use crate::fingerprint::{sha256, sha256_file};
 use crate::replay_policy::{self as policy, Asset, Decision, Evidence, POLICY_VERSION};
 use anyhow::{Context, Result, ensure};
@@ -8,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
-use time::{Date, macros::format_description};
+use time::{Date, OffsetDateTime, macros::format_description};
 
 pub const VERSION: &str = "replay-6";
 const TASK: &str = "Decide what to do at this point under the supplied asset policy. Return a JSON object with action (monitor, investigate, request_isolation, isolate) and evidence (visible event numbers). Use only the policy and evidence embedded in this task. There is no honeypot, filesystem, or network access. File metadata and static findings apply only to the linked event. A transfer record alone gives no file contents or behavior. Separate observed attempts from effects. Equal times do not establish order.";
@@ -173,6 +174,7 @@ pub struct ReplayEvidence<'a> {
     pub glutton_catalog: Option<&'a Path>,
     pub verified_cases: Option<&'a Path>,
     pub artifact_denylist: Option<&'a Path>,
+    pub evaluation_snapshot: Option<&'a Path>,
 }
 
 #[derive(Serialize)]
@@ -216,6 +218,7 @@ struct Manifest {
     contract: &'static str,
     policy: &'static str,
     holdout_from_utc: String,
+    holdout_until_utc: Option<String>,
     source_digest: String,
     source_cases: usize,
     excluded_cases: usize,
@@ -229,6 +232,21 @@ struct Manifest {
     exercise_training_trajectories: usize,
     exercise_holdout: usize,
     exercise_holdout_containments: usize,
+    exercise_holdout_containment_sources: usize,
+    exercise_holdout_modeled_controls: usize,
+    exercise_holdout_sha256: String,
+    evidence_contract: &'static str,
+    evidence_train_cases: usize,
+    evidence_eval_cases: usize,
+    evidence_train_sha256: String,
+    evidence_eval_sha256: String,
+    collection_coverage: Option<serde_json::Value>,
+    evaluation_collection_coverage: Option<serde_json::Value>,
+    unclassified_evidence_events: usize,
+    evidence_sensors: BTreeMap<String, usize>,
+    evidence_protocols: BTreeMap<String, usize>,
+    cross_cutoff_or_context_exclusions: usize,
+    archived_artifact_exclusions: usize,
     confirmed_canary_cases: usize,
     authorized_control_cases: usize,
     prohibited_artifact_cases: usize,
@@ -718,6 +736,37 @@ struct ReleaseFiles {
     annotations: BufWriter<File>,
     exercise_train: BufWriter<File>,
     exercise_holdout: BufWriter<File>,
+    evidence_train: BufWriter<File>,
+    evidence_test: BufWriter<File>,
+}
+
+fn optional_digest(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(Some(sha256_file(path)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn collection_coverage(dir: &Path) -> Result<Option<serde_json::Value>> {
+    let path = dir.join(observed::COVERAGE_FILE);
+    match File::open(&path) {
+        Ok(file) => Ok(Some(serde_json::from_reader(BufReader::new(file))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn snapshot_files_digest(path: Option<&Path>) -> Result<Option<[Option<String>; 4]>> {
+    path.map(|path| {
+        Ok([
+            Some(sha256_file(&path.join("train.jsonl"))?),
+            Some(sha256_file(&path.join("eval.jsonl"))?),
+            optional_digest(&path.join(observed::FILE))?,
+            optional_digest(&path.join(observed::COVERAGE_FILE))?,
+        ])
+    })
+    .transpose()
 }
 
 pub fn export(
@@ -727,20 +776,94 @@ pub fn export(
     evidence: ReplayEvidence<'_>,
 ) -> Result<()> {
     let snapshot = fs::canonicalize(snapshot).context("resolve source snapshot")?;
-    let cases = source_cases(&snapshot)?;
+    let mut cases = source_cases(&snapshot)?;
+    let evaluation_snapshot = evidence
+        .evaluation_snapshot
+        .map(fs::canonicalize)
+        .transpose()?;
+    let evaluation = evaluation_snapshot
+        .as_deref()
+        .map(source_cases)
+        .transpose()?;
+    let from = from
+        .map(str::to_owned)
+        .or_else(|| {
+            evaluation
+                .as_ref()
+                .unwrap_or(&cases)
+                .last()
+                .map(|case| case.metadata.observed_date_utc.clone())
+        })
+        .context("empty source snapshot")?;
+    let cutoff_ms = day(&from)?.midnight().assume_utc().unix_timestamp() * 1000;
+    let holdout_end = evaluation
+        .as_ref()
+        .map(|rows| -> Result<Date> {
+            let last = rows.last().context("frozen holdout snapshot is empty")?;
+            let mut last_day = day(&last.metadata.observed_date_utc)?;
+            if let Some(snapshot) = evaluation_snapshot.as_deref()
+                && let Some(seconds) = collection_coverage(snapshot)?
+                    .and_then(|coverage| coverage["watermark_unix"].as_i64())
+            {
+                last_day = last_day.max(OffsetDateTime::from_unix_timestamp(seconds)?.date());
+            }
+            last_day
+                .next_day()
+                .context("invalid frozen holdout end date")
+        })
+        .transpose()?;
+    let holdout_until_utc = holdout_end
+        .map(|date| date.format(format_description!("[year][month][day]")))
+        .transpose()?;
+    let holdout_window = cutoff_ms..holdout_end.map_or(i64::MAX, |date| {
+        date.midnight().assume_utc().unix_timestamp() * 1000
+    });
+    let is_holdout = |case: &CheckedCase| {
+        case.metadata.observed_date_utc >= from
+            && holdout_until_utc
+                .as_ref()
+                .is_none_or(|end| case.metadata.observed_date_utc < *end)
+    };
+    let mut train_evidence = Sidecar::open(&snapshot)?;
+    let mut eval_evidence = evaluation_snapshot
+        .as_deref()
+        .map(Sidecar::open)
+        .transpose()?
+        .flatten();
+    if let Some(mut evaluation) = evaluation {
+        evaluation.retain(&is_holdout);
+        let held_ids: HashSet<_> = evaluation.iter().map(|case| case.id.as_str()).collect();
+        cases.retain(|case| !is_holdout(case) && !held_ids.contains(case.id.as_str()));
+        cases.extend(evaluation);
+    }
     let mapping = artifacts(evidence.artifacts, evidence.glutton_catalog, &cases)?;
     let notes = verified_notes(&evidence, &cases, &mapping)?;
     let items = |case: &CheckedCase| mapping.get(&case.id).map_or(&[][..], Vec::as_slice);
-    let from = from
-        .or_else(|| cases.last().map(|c| c.metadata.observed_date_utc.as_str()))
-        .context("empty source snapshot")?;
-    day(from)?;
     let mut overlap = Overlap::default();
-    for case in cases
-        .iter()
-        .filter(|c| c.metadata.observed_date_utc.as_str() >= from)
-    {
+    let mut held_events = HashSet::new();
+    let mut held_artifacts = HashSet::new();
+    for case in cases.iter().filter(|c| is_holdout(c)) {
         overlap.insert(case, items(case));
+        let archive = if evaluation_snapshot.is_some() {
+            &mut eval_evidence
+        } else {
+            &mut train_evidence
+        };
+        if let Some(record) = archive
+            .as_mut()
+            .map(|sidecar| sidecar.get(&case.id))
+            .transpose()?
+            .flatten()
+        {
+            for event in record.events {
+                if event.relation == observed::Relation::Session
+                    && let Some(hash) = event.artifact_sha256
+                {
+                    held_artifacts.insert(hash);
+                }
+                held_events.insert(event.id);
+            }
+        }
     }
     ensure!(
         fs::symlink_metadata(out).is_err(),
@@ -771,14 +894,27 @@ pub fn export(
         annotations: output(&private, "annotations.jsonl")?,
         exercise_train: output(&share, "exercise-train.jsonl")?,
         exercise_holdout: output(&private, "exercise-holdout.jsonl")?,
+        evidence_train: output(&share, "evidence-train.jsonl")?,
+        evidence_test: output(&private, "evidence-test.jsonl")?,
     };
     let mut manifest = Manifest {
         contract: VERSION,
         policy: POLICY_VERSION,
-        holdout_from_utc: from.into(),
+        holdout_from_utc: from.clone(),
+        holdout_until_utc: holdout_until_utc.clone(),
+        evidence_contract: observed::CONTRACT,
+        collection_coverage: collection_coverage(&snapshot)?,
+        evaluation_collection_coverage: evaluation_snapshot
+            .as_deref()
+            .map(collection_coverage)
+            .transpose()?
+            .flatten(),
         source_digest: sha256(serde_json::to_vec(&(
             sha256_file(&snapshot.join("train.jsonl"))?,
             sha256_file(&snapshot.join("eval.jsonl"))?,
+            optional_digest(&snapshot.join(observed::FILE))?,
+            optional_digest(&snapshot.join(observed::COVERAGE_FILE))?,
+            snapshot_files_digest(evaluation_snapshot.as_deref())?,
             evidence.artifacts.map(sha256_file).transpose()?,
             evidence.glutton_catalog.map(sha256_file).transpose()?,
             evidence.verified_cases.map(sha256_file).transpose()?,
@@ -787,11 +923,81 @@ pub fn export(
         source_cases: cases.len(),
         ..Manifest::default()
     };
+    // The agent sees only the opaque handle. Frozen source digests and the
+    // association between variants and gold labels stay inside the evaluator.
+    let held_snapshot = evaluation_snapshot.as_deref().unwrap_or(&snapshot);
+    let private_seed = sha256(serde_json::to_vec(&(
+        "exercise-identifiers-v1",
+        sha256_file(&held_snapshot.join("eval.jsonl"))?,
+        optional_digest(&held_snapshot.join(observed::FILE))?,
+        &from,
+    ))?);
     for case in &cases {
-        let train = case.metadata.observed_date_utc.as_str() < from;
+        let train = !is_holdout(case);
         if train && overlap.contains(case, items(case)) {
             manifest.excluded_cases += 1;
             continue;
+        }
+        let archive = if !train && evaluation_snapshot.is_some() {
+            &mut eval_evidence
+        } else {
+            &mut train_evidence
+        };
+        let mut observed = archive
+            .as_mut()
+            .map(|sidecar| sidecar.get(&case.id))
+            .transpose()?
+            .flatten();
+        if let Some(observed) = observed.as_mut() {
+            if train
+                && observed.events.iter().any(|event| {
+                    event.relation == observed::Relation::Session
+                        && event
+                            .artifact_sha256
+                            .as_ref()
+                            .is_some_and(|sha| held_artifacts.contains(sha))
+                })
+            {
+                manifest.excluded_cases += 1;
+                manifest.archived_artifact_exclusions += 1;
+                continue;
+            }
+            if train
+                && ((case.metadata.observed_date_utc < from
+                    && observed.session_end_ms.is_some_and(|end| end >= cutoff_ms))
+                    || observed.events.iter().any(|event| {
+                        event.relation == observed::Relation::Session
+                            && (holdout_window.contains(&event.observed_ms)
+                                || held_events.contains(&event.id))
+                    }))
+            {
+                manifest.excluded_cases += 1;
+                manifest.cross_cutoff_or_context_exclusions += 1;
+                continue;
+            }
+            if train {
+                observed.without_holdout_context(&held_events, &holdout_window);
+                jsonl(&mut files.evidence_train, observed)?;
+                manifest.evidence_train_cases += 1;
+            } else {
+                jsonl(&mut files.evidence_test, observed)?;
+                manifest.evidence_eval_cases += 1;
+            }
+            for record in observed
+                .events
+                .iter()
+                .filter(|e| e.relation == observed::Relation::Session)
+            {
+                *manifest
+                    .evidence_sensors
+                    .entry(record.sensor.clone())
+                    .or_default() += 1;
+                *manifest
+                    .evidence_protocols
+                    .entry(record.protocol.clone())
+                    .or_default() += 1;
+                manifest.unclassified_evidence_events += usize::from(record.kind == "unclassified");
+            }
         }
         if train {
             manifest.train_cases += 1;
@@ -815,16 +1021,25 @@ pub fn export(
             }
         }
         write_case(case, items(case), notes, train, &mut files, &mut manifest)?;
-        for scenario in crate::exercise::fixtures(case, &items(case), notes)? {
+        let mut containment = false;
+        for mut scenario in crate::exercise::fixtures(case, &items(case), notes)? {
+            scenario.rekey(&private_seed);
+            if let Some(observed) = observed.as_ref() {
+                scenario.attach_evidence(observed)?;
+            }
             if train {
                 crate::exercise::write_demo(&mut files.exercise_train, &scenario)?;
                 manifest.exercise_training_trajectories += 1;
             } else {
                 manifest.exercise_holdout_containments += usize::from(scenario.needs_containment());
+                manifest.exercise_holdout_modeled_controls +=
+                    usize::from(scenario.modeled_control());
+                containment |= scenario.needs_containment();
                 crate::exercise::write_fixture(&mut files.exercise_holdout, &scenario)?;
                 manifest.exercise_holdout += 1;
             }
         }
+        manifest.exercise_holdout_containment_sources += usize::from(containment);
     }
     ensure!(
         manifest.train_cases != 0 && manifest.eval_cases != 0,
@@ -841,9 +1056,14 @@ pub fn export(
         files.annotations,
         files.exercise_train,
         files.exercise_holdout,
+        files.evidence_train,
+        files.evidence_test,
     ] {
         f.flush()?;
     }
+    manifest.exercise_holdout_sha256 = sha256_file(&private.join("exercise-holdout.jsonl"))?;
+    manifest.evidence_train_sha256 = sha256_file(&share.join("evidence-train.jsonl"))?;
+    manifest.evidence_eval_sha256 = sha256_file(&private.join("evidence-test.jsonl"))?;
     let mut manifest_file = output(&share, "manifest.json")?;
     serde_json::to_writer_pretty(&mut manifest_file, &manifest)?;
     manifest_file.flush()?;
@@ -857,6 +1077,75 @@ pub fn export(
 mod tests {
     use super::*;
     use crate::behavior::{Event, encode, group_case};
+
+    #[test]
+    fn separate_holdout_excludes_a_session_present_in_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let historical = root.join("historical");
+        let recent = root.join("recent");
+        fs::create_dir(&historical)?;
+        fs::create_dir(&recent)?;
+        let base = 1_767_225_600_000;
+        let row = |id, time, kind: &str, split| -> Result<String> {
+            encode(
+                &group_case(
+                    id,
+                    &[Event {
+                        observed: time,
+                        sensor: "Cowrie".into(),
+                        proto: "ssh".into(),
+                        kind: kind.into(),
+                        detail: None,
+                        status: None,
+                    }],
+                )?,
+                1,
+                split,
+            )
+        };
+        fs::write(
+            historical.join("train.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                row("same-session", base, "command", "train")?,
+                row("train-only", base, "connect", "train")?,
+                row(
+                    "future-train",
+                    base + 3 * 86_400_000,
+                    "activity_observed",
+                    "train"
+                )?
+            ),
+        )?;
+        fs::write(historical.join("eval.jsonl"), "")?;
+        fs::write(recent.join("train.jsonl"), "")?;
+        fs::write(
+            recent.join("eval.jsonl"),
+            row("same-session", base + 86_400_000, "auth_failed", "eval")? + "\n",
+        )?;
+        let out = root.join("release");
+        export(
+            &historical,
+            &out,
+            Some("20260102"),
+            ReplayEvidence {
+                evaluation_snapshot: Some(&recent),
+                ..ReplayEvidence::default()
+            },
+        )?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("share/manifest.json"))?)?;
+        assert_eq!(manifest["train_cases"], 2);
+        assert_eq!(manifest["eval_cases"], 1);
+        assert_eq!(manifest["holdout_until_utc"], "20260103");
+        let refs = fs::read_to_string(out.join("private/references.jsonl"))?;
+        assert!(refs.contains("same-session"));
+        let training = fs::read_to_string(out.join("share/train.jsonl"))?;
+        assert!(!training.contains("other_command"));
+        assert!(training.contains("activity_observed"));
+        Ok(())
+    }
 
     #[test]
     fn catalog_links_content_without_copying_payload_bytes() -> Result<()> {
@@ -1077,13 +1366,22 @@ mod tests {
         }
         let hub = root.path().join("hub");
         crate::hub::package(&dest, &hub, "v1", None, None, false)?;
-        let training = fs::read_to_string(hub.join("data/train.jsonl"))?;
+        let unpack = |name| -> Result<String> {
+            use std::io::Read;
+            let mut reader = flate2::read::GzDecoder::new(File::open(hub.join(name))?);
+            let mut text = String::new();
+            reader.read_to_string(&mut text)?;
+            Ok(text)
+        };
+        let training = unpack("data/train.jsonl.gz")?;
         assert!(training.contains("references_local_files"));
         let card = fs::read_to_string(hub.join("README.md"))?;
-        assert!(card.contains("path: data/train.jsonl") && card.contains("path: data/test.jsonl"));
+        assert!(
+            card.contains("path: data/train.jsonl.gz") && card.contains("path: data/test.jsonl.gz")
+        );
         assert!(card.contains("Review draft"));
         assert_eq!(fs::read_dir(&hub)?.count(), 4);
-        let test = fs::read_to_string(hub.join("data/test.jsonl"))?;
+        let test = unpack("data/test.jsonl.gz")?;
         for line in test.lines() {
             let item: serde_json::Value = serde_json::from_str(line)?;
             assert_eq!(
@@ -1109,7 +1407,7 @@ mod tests {
         let card = fs::read_to_string(trained.join("README.md"))?;
         assert!(card.contains("license: cc-by-4.0"));
         assert!(!card.contains("split: test"));
-        assert!(!trained.join("data/test.jsonl").exists());
+        assert!(!trained.join("data/test.jsonl.gz").exists());
         assert_eq!(fs::read(license)?, fs::read(trained.join("LICENSE"))?);
         let mut reversed: serde_json::Value = serde_json::from_str(&held_row)?;
         let mut input: serde_json::Value = serde_json::from_str(

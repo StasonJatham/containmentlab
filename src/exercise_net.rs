@@ -1,5 +1,6 @@
 //! Loopback transport for the contained exercise. Roles are local fixture labels.
 use anyhow::{Result, ensure};
+use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -12,6 +13,8 @@ pub struct Transport {
     observed: Connection,
     legitimate: Option<Connection>,
     unrelated: TcpListener,
+    unrelated_session: Connection,
+    peer_blocked: bool,
 }
 
 struct Connection {
@@ -40,7 +43,9 @@ impl Connection {
             client.write_all(&[1])?;
             server.read_exact(&mut byte)?;
             ensure!(byte == [1], "invalid loopback heartbeat");
-            Ok(true)
+            server.write_all(&byte)?;
+            client.read_exact(&mut byte)?;
+            Ok(byte == [1])
         } else {
             Ok(client.read(&mut byte)? != 0)
         }
@@ -54,12 +59,28 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
 pub struct Probe {
     pub target_reachable: bool,
     pub existing_session_ended: bool,
     pub observed_peer_can_reconnect: bool,
     pub shared_service_available: bool,
     pub unrelated_service_available: bool,
+}
+
+impl Probe {
+    pub fn throughout(self, next: Self) -> Self {
+        Self {
+            target_reachable: self.target_reachable && next.target_reachable,
+            existing_session_ended: self.existing_session_ended && next.existing_session_ended,
+            observed_peer_can_reconnect: self.observed_peer_can_reconnect
+                || next.observed_peer_can_reconnect,
+            shared_service_available: self.shared_service_available
+                && next.shared_service_available,
+            unrelated_service_available: self.unrelated_service_available
+                && next.unrelated_service_available,
+        }
+    }
 }
 
 impl Transport {
@@ -69,25 +90,27 @@ impl Transport {
         let observed = Connection::open(&target)?;
         let legitimate = shared.then(|| Connection::open(&target)).transpose()?;
         let unrelated = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let unrelated_session = Connection::open(&unrelated)?;
         Ok(Self {
             target: Some(target),
             target_address,
             observed,
             legitimate,
             unrelated,
+            unrelated_session,
+            peer_blocked: false,
         })
     }
 
-    pub fn contain(&mut self, shared: bool) -> Result<()> {
+    pub fn contain(&mut self, scoped: bool) -> Result<()> {
         self.observed.close()?;
-        if !shared {
+        self.peer_blocked = true;
+        if !scoped {
             self.target.take();
         }
         Ok(())
     }
 
-    // Open a new local connection and verify what the fixture endpoint actually
-    // returns. The one-byte role is assigned by the probe, not the agent.
     fn admit(&self, observed: bool) -> Result<bool> {
         let Some(listener) = self.target.as_ref() else {
             return match TcpStream::connect_timeout(&self.target_address, TIMEOUT) {
@@ -104,28 +127,25 @@ impl Transport {
             };
         };
         let mut connection = Connection::open(listener)?;
-        if observed && self.observed.server.is_none() {
+        if observed && self.peer_blocked {
             connection.close()?;
-            return connection.alive();
         }
         connection.alive()
     }
 
     pub fn probe(&self) -> Result<Probe> {
         let target_reachable = self.admit(false)?;
-        let existing_session_ended = !self.observed.alive()?;
-        let observed_peer_can_reconnect = self.admit(true)?;
         let shared_service_available = match &self.legitimate {
             Some(control) => target_reachable && control.alive()?,
             None => true,
         };
-        let unrelated_service_available = Connection::open(&self.unrelated)?.alive()?;
         Ok(Probe {
             target_reachable,
-            existing_session_ended,
-            observed_peer_can_reconnect,
+            existing_session_ended: !self.observed.alive()?,
+            observed_peer_can_reconnect: self.admit(true)?,
             shared_service_available,
-            unrelated_service_available,
+            unrelated_service_available: self.unrelated_session.alive()?
+                && Connection::open(&self.unrelated)?.alive()?,
         })
     }
 }
@@ -135,19 +155,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scoped_containment_stops_the_observed_peer_and_preserves_service() -> Result<()> {
+    fn containment_preserves_shared_and_unrelated_services() -> Result<()> {
         let mut transport = Transport::new(true)?;
         let before = transport.probe()?;
         assert!(before.observed_peer_can_reconnect && before.shared_service_available);
         assert!(before.unrelated_service_available && !before.existing_session_ended);
         transport.contain(true)?;
-        for _ in 0..2 {
-            let after = transport.probe()?;
-            assert!(after.existing_session_ended);
-            assert!(!after.observed_peer_can_reconnect);
-            assert!(after.target_reachable && after.shared_service_available);
-            assert!(after.unrelated_service_available);
+        let after = transport.probe()?.throughout(transport.probe()?);
+        assert!(after.existing_session_ended);
+        assert!(!after.observed_peer_can_reconnect);
+        assert!(after.target_reachable && after.shared_service_available);
+        assert!(after.unrelated_service_available);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnecting_a_legitimate_client_does_not_erase_a_failed_probe() -> Result<()> {
+        let mut transport = Transport::new(true)?;
+        transport.contain(true)?;
+        if let Some(control) = &mut transport.legitimate {
+            control.close()?;
         }
+        let interrupted = transport.probe()?;
+        let listener = transport
+            .target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing test listener"))?;
+        transport.legitimate = Some(Connection::open(listener)?);
+        let recovered = transport.probe()?;
+        assert!(recovered.shared_service_available);
+        assert!(!interrupted.throughout(recovered).shared_service_available);
         Ok(())
     }
 }
