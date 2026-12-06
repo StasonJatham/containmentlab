@@ -1,0 +1,39 @@
+[package]
+name = "pottrace"
+version = "0.2.0"
+description = "Build incident-response datasets and SIEM/SOAR exercises from T-Pot over SSH"
+repository = "https://github.com/StasonJatham/pottrace"
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+anyhow = "1"
+time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
+clap = { version = "4", features = ["derive", "string"] }
+rusqlite = "0.43"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tempfile = "3"
+
+[dev-dependencies]
+schemars = "1.2.3"
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$project"
+PATH="${PATH:-}:${HOME:-}/.cargo/bin"
+export PATH
+cargo fmt --all --check
+cargo clippy --locked --release --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --release --workspace --all-features
+cargo audit --file Cargo.lock --deny warnings

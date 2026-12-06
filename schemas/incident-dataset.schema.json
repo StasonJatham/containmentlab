@@ -1,0 +1,587 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "T-Pot incident-response datasets",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/train"
+    },
+    {
+      "$ref": "#/$defs/evaluation"
+    },
+    {
+      "$ref": "#/$defs/prediction"
+    },
+    {
+      "$ref": "#/$defs/timeline"
+    },
+    {
+      "$ref": "#/$defs/manifest"
+    }
+  ],
+  "$defs": {
+    "train": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Message"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "prefixItems": [
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/Message"
+                },
+                {
+                  "properties": {
+                    "role": {
+                      "const": "system"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/Message"
+                },
+                {
+                  "properties": {
+                    "role": {
+                      "const": "user"
+                    },
+                    "content": {
+                      "type": "string",
+                      "contentMediaType": "application/json",
+                      "contentSchema": {
+                        "$ref": "#/$defs/timeline"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/Message"
+                },
+                {
+                  "properties": {
+                    "role": {
+                      "const": "assistant"
+                    },
+                    "content": {
+                      "type": "string",
+                      "contentMediaType": "application/json",
+                      "contentSchema": {
+                        "$ref": "#/$defs/Reference"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "metadata",
+        "messages"
+      ]
+    },
+    "Metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sensor": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string"
+        },
+        "behavior_group": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "observed_date_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{8}$"
+        },
+        "event_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        },
+        "sequence_group": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "matching_cases": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        }
+      },
+      "required": [
+        "sensor",
+        "protocol",
+        "behavior_group",
+        "tags",
+        "observed_date_utc",
+        "event_count",
+        "sequence_group",
+        "matching_cases",
+        "provenance"
+      ]
+    },
+    "Provenance": {
+      "type": "string",
+      "enum": [
+        "observed_honeypot"
+      ]
+    },
+    "Message": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/Role"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ]
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "system",
+        "user",
+        "assistant"
+      ]
+    },
+    "evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Message"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/Message"
+                },
+                {
+                  "properties": {
+                    "role": {
+                      "const": "system"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/Message"
+                },
+                {
+                  "properties": {
+                    "role": {
+                      "const": "user"
+                    },
+                    "content": {
+                      "type": "string",
+                      "contentMediaType": "application/json",
+                      "contentSchema": {
+                        "$ref": "#/$defs/timeline"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "reference": {
+          "$ref": "#/$defs/Reference"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata"
+        }
+      },
+      "required": [
+        "id",
+        "input",
+        "reference",
+        "metadata"
+      ]
+    },
+    "Reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next_check": {
+          "$ref": "#/$defs/NextCheck"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 1
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "label",
+        "facts",
+        "actions",
+        "next_check",
+        "evidence"
+      ]
+    },
+    "Label": {
+      "type": "string",
+      "enum": [
+        "connection_only",
+        "authentication_only",
+        "session_activity",
+        "protocol_activity"
+      ]
+    },
+    "NextCheck": {
+      "type": "string",
+      "enum": [
+        "review_transfer_records",
+        "review_session_transcript",
+        "review_authentication_records",
+        "review_sensor_records",
+        "review_request_records",
+        "review_connection_records"
+      ]
+    },
+    "prediction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "prediction": {
+          "$ref": "#/$defs/Reference"
+        }
+      },
+      "required": [
+        "id",
+        "prediction"
+      ]
+    },
+    "timeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sensor": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string"
+        },
+        "timeline": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TimelineEvent"
+          },
+          "minItems": 1
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sensor",
+        "protocol",
+        "timeline",
+        "truncated"
+      ]
+    },
+    "TimelineEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        },
+        "t_s": {
+          "type": "number",
+          "format": "double",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "until_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "repeat_offsets_ms": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "required": [
+        "event",
+        "t_s",
+        "kind",
+        "count",
+        "detail",
+        "status",
+        "until_s",
+        "repeat_offsets_ms"
+      ]
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cumulative": {
+          "type": "boolean",
+          "const": true
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "const": 2
+        },
+        "eligible_from": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "eligible_until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source_watermark": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "near_duplicate_sequences_removed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "eval_percent": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "eligible_cases": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "behavior_families": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "coverage": {
+          "$ref": "#/$defs/SplitValues"
+        },
+        "counts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaseCount"
+          }
+        },
+        "totals": {
+          "$ref": "#/$defs/SplitValues2"
+        },
+        "missing_eval_labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "missing_train_labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        }
+      },
+      "required": [
+        "cumulative",
+        "schema_version",
+        "eligible_from",
+        "eligible_until",
+        "source_watermark",
+        "near_duplicate_sequences_removed",
+        "eval_percent",
+        "eligible_cases",
+        "behavior_families",
+        "coverage",
+        "counts",
+        "totals",
+        "missing_eval_labels",
+        "missing_train_labels"
+      ]
+    },
+    "SplitValues": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "train": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "eval": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "train",
+        "eval"
+      ]
+    },
+    "CaseCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "split": {
+          "$ref": "#/$defs/Split"
+        },
+        "sensor": {
+          "type": "string"
+        },
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "cases": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "split",
+        "sensor",
+        "label",
+        "cases"
+      ]
+    },
+    "Split": {
+      "type": "string",
+      "enum": [
+        "train",
+        "eval"
+      ]
+    },
+    "SplitValues2": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "train": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "eval": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "train",
+        "eval"
+      ]
+    }
+  }
+}

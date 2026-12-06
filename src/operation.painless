@@ -1,0 +1,34 @@
+boolean letter(int c) { return c >= 65 && c <= 90 || c >= 97 && c <= 122; }
+boolean word(int c) { return letter(c) || c >= 48 && c <= 57 || c == 95 || c == 46 || c == 45; }
+def row = params['_source'];
+if (row.type == 'Cowrie' && (row.eventid == 'cowrie.command.input' || row.eventid == 'cowrie.command.failed')) {
+  def raw = row.input;
+  if (!(raw instanceof String)) return 'other_command';
+  String text = (String)raw;
+  String s = text.substring(0, text.length() < 128 ? text.length() : 128).trim();
+  int first = 0;
+  if (s.startsWith('/')) {
+    int pos = 0;
+    while (pos < s.length() && (word(s.charAt(pos)) || s.charAt(pos) == 47)) {
+      if (s.charAt(pos) == 47) first = pos + 1;
+      ++pos;
+    }
+    if (first < 3) return 'other_command';
+  }
+  int end = first;
+  while (end < s.length() && word(s.charAt(end))) ++end;
+  return params.commands.getOrDefault(s.substring(first, end), 'other_command');
+}
+if (row.type == 'Redishoneypot') {
+  def value = row.action;
+  if (value instanceof List && !value.isEmpty()) value = value[0];
+  if (!(value instanceof String)) return 'redis_other_command';
+  String text = (String)value;
+  String s = text.substring(0, text.length() < 80 ? text.length() : 80);
+  int first = 0;
+  while (first < s.length() && !letter(s.charAt(first))) ++first;
+  int end = first;
+  while (end < s.length() && letter(s.charAt(end))) ++end;
+  return params.redis.getOrDefault(s.substring(first,end).toUpperCase(Locale.ROOT), 'redis_other_command');
+}
+return null;

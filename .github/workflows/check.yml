@@ -1,0 +1,27 @@
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    container: rust:1.96-trixie
+    steps:
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl libsqlite3-dev pkg-config
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install quality tools
+        run: |
+          rustup component add clippy rustfmt
+          cargo install cargo-audit --version 0.23.0 --locked
+      - name: Test and audit
+        run: ./check
