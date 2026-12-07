@@ -145,10 +145,6 @@ printf '\n200'
     assert!(!diagnostics.contains("untrusted-fault-marker"));
     ok(recovered)?;
     let argv = fs::read_to_string(root.join("ssh-args"))?;
-    assert_eq!(
-        argv.lines().filter(|arg| arg.contains("/_search?")).count(),
-        4
-    );
     assert!(argv.lines().any(|a| a == "env-host"));
     assert!(argv.contains("StrictHostKeyChecking=yes"));
     assert!(argv.contains("tpot-"));
@@ -161,8 +157,19 @@ printf '\n200'
     );
     assert!(argv.contains("curl"));
     let db = Connection::open(root.join("data/events.sqlite3"))?;
-    let receipt: String =
-        db.query_row("SELECT receipt FROM source_windows", [], |row| row.get(0))?;
+    let completed: i64 =
+        db.query_row("SELECT COUNT(*) FROM source_windows", [], |row| row.get(0))?;
+    // The restart can append a short window when the clock advances past the saved cutoff.
+    assert!((1..=2).contains(&completed));
+    assert_eq!(
+        argv.lines().filter(|arg| arg.contains("/_search?")).count(),
+        1 + 3 * usize::try_from(completed)?
+    );
+    let receipt: String = db.query_row(
+        "SELECT receipt FROM source_windows ORDER BY start",
+        [],
+        |row| row.get(0),
+    )?;
     let receipt: Value = serde_json::from_str(&receipt)?;
     assert_eq!(receipt["accepted_by_sensor"]["Cowrie"], 2);
     assert_eq!(receipt["rejected_by_reason"]["invalid event timestamp"], 1);

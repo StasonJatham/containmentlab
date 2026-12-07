@@ -93,6 +93,14 @@ struct VerifiedCase {
     attestation_sha256: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizationReceipt {
+    case_id: String,
+    event: usize,
+    authorization_record_id: String,
+}
+
 fn verified_notes(
     paths: &ReplayEvidence<'_>,
     cases: &[CheckedCase],
@@ -126,6 +134,32 @@ fn verified_notes(
                 },
                 "verification has an incompatible event anchor"
             );
+            if item.note.kind == NoteKind::AuthorizedControl {
+                let receipt = path
+                    .parent()
+                    .context("missing attestation directory")?
+                    .join("attestations")
+                    .join(format!("{}.json", item.attestation_sha256));
+                let metadata = receipt
+                    .symlink_metadata()
+                    .context("missing authorization receipt")?;
+                ensure!(
+                    metadata.is_file() && metadata.len() <= 8192,
+                    "invalid authorization receipt file"
+                );
+                let bytes = fs::read(&receipt)?;
+                ensure!(
+                    sha256(&bytes) == item.attestation_sha256,
+                    "authorization receipt checksum mismatch"
+                );
+                let receipt: AuthorizationReceipt = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    receipt.case_id == item.case_id
+                        && receipt.event == item.note.event
+                        && !receipt.authorization_record_id.trim().is_empty(),
+                    "authorization receipt does not identify a source approval for this case and event"
+                );
+            }
             ensure!(
                 notes.insert(item.case_id, vec![item.note]).is_none(),
                 "multiple attestations for one case"
@@ -1022,11 +1056,9 @@ pub fn export(
         }
         write_case(case, items(case), notes, train, &mut files, &mut manifest)?;
         let mut containment = false;
-        for mut scenario in crate::exercise::fixtures(case, &items(case), notes)? {
+        for mut scenario in crate::exercise::fixtures(case, &items(case), notes, observed.as_ref())?
+        {
             scenario.rekey(&private_seed);
-            if let Some(observed) = observed.as_ref() {
-                scenario.attach_evidence(observed)?;
-            }
             if train {
                 crate::exercise::write_demo(&mut files.exercise_train, &scenario)?;
                 manifest.exercise_training_trajectories += 1;
@@ -1217,23 +1249,27 @@ mod tests {
         )?;
         fs::write(source.join("eval.jsonl"), encode(&held, 1, "eval")? + "\n")?;
         let verified = temp.path().join("review.jsonl");
-        fs::write(&verified, serde_json::json!({"case_id":"control","note":{"event":1,"kind":"authorized_control"},"attestation_sha256":"b".repeat(64)}).to_string()+"\n")?;
+        let receipt = serde_json::to_vec(&serde_json::json!({
+            "case_id":"control","event":1,"authorization_record_id":"test-approved-run"
+        }))?;
+        let receipt_hash = sha256(&receipt);
+        fs::write(&verified, serde_json::json!({"case_id":"control","note":{"event":1,"kind":"authorized_control"},"attestation_sha256":receipt_hash}).to_string()+"\n")?;
         let denylist = temp.path().join("denylist");
         let catalog = temp.path().join("catalog");
         fs::write(&denylist, format!("{hash}\n"))?;
         fs::write(&catalog, format!("{hash}\t42\n"))?;
         let out = temp.path().join("release");
-        export(
-            &source,
-            &out,
-            Some("20260102"),
-            ReplayEvidence {
-                verified_cases: Some(&verified),
-                glutton_catalog: Some(&catalog),
-                artifact_denylist: Some(&denylist),
-                ..ReplayEvidence::default()
-            },
-        )?;
+        let inputs = || ReplayEvidence {
+            verified_cases: Some(&verified),
+            glutton_catalog: Some(&catalog),
+            artifact_denylist: Some(&denylist),
+            ..ReplayEvidence::default()
+        };
+        assert!(export(&source, &out, Some("20260102"), inputs()).is_err());
+        let attestations = temp.path().join("attestations");
+        fs::create_dir(&attestations)?;
+        fs::write(attestations.join(format!("{receipt_hash}.json")), receipt)?;
+        export(&source, &out, Some("20260102"), inputs())?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(out.join("share/manifest.json"))?)?;
         assert_eq!(manifest["authorized_control_cases"], 1);

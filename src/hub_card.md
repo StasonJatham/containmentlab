@@ -1,73 +1,38 @@
-# T-Pot Incident Response Replay
+# ContainmentLab T-Pot Incident Response Dataset
 
-## Dataset description
+Training examples for agents that investigate security alerts, decide when to
+contain activity, and verify the outcome. The evidence comes from observed
+[T-Pot honeypot](https://github.com/telekom-security/tpotce) events processed by
+[ContainmentLab](https://github.com/StasonJatham/containmentlab).
 
-Incident-response decision tasks with timelines derived from sanitized T-Pot
-honeypot events. Asset policies are hypothetical. Training answers are derived
-by deterministic rules under those policies. One observed case can produce
-several decision points and policy variants.
+## What is included
 
-## Dataset structure
+| Configuration | Contents | Use |
+| --- | --- | --- |
+| `response` | Chat examples with timelines and reference decisions | Train structured incident-response decisions and evidence citations |
+| `exercise_trajectories` | Initial alerts, reference tool calls, tool results, and sandbox scores | Train agents to investigate, obtain approval, contain activity, and verify the outcome |
+| `observed_evidence` | Sanitized T-Pot event records with case-relative timestamps, coverage flags, and file hashes when recorded | Build structured evidence inputs and measure what an agent could see at a given time |
 
-The `exercise_trajectories` configuration contains training traces with an
-initial alert, ordered structured tool calls, tool results and a final score.
-Honeypot logs supply evidence. The asset policy and authorization record belong
-to the controlled exercise. Isolation acts on an owned loopback service and
-existing session. The exercise verifies the outcome with a separate probe.
-Held-out exercise state stays with the evaluator.
+File observations contain metadata only. The public dataset excludes raw
+scripts, binaries, payload bytes, and unsanitized commands. The manifest
+reports coverage of static file reports for each release.
 
-Each data file is gzip-compressed JSONL. The `observed_evidence` configuration
-contains one row per covered training case. Event IDs, source, protocol,
-and source timestamp precision are retained. Time values are offsets from the
-first session millisecond. Rows flag incomplete session or nearby
-coverage. A `nearby` relation records time proximity only. The evaluator retains
-the typed holdout evidence.
+Files are gzip-compressed JSONL. Trajectories are generated deterministically
+from observed evidence and an exercise policy. Authorization can be modeled.
+Paired trajectories test decisions with full and partial evidence. Group
+trajectory variants by `metadata.behavior_family` when resplitting the data.
+Containment scores measure effects on local sandbox services. The interactive
+holdout and its answer keys stay with the evaluator.
 
-The `response` configuration contains JSONL. Each row has an opaque `id` and
-`messages`, an ordered array of `role` and `content` objects. In both splits the
-system message gives instructions and the user message contains JSON-encoded
-evidence and policy. Training appends an assistant decision. Test inputs end
-at the user message. Searchable releases keep those decision test inputs
-local because they share cases with the acting holdout. Evaluation answers and
-evidence ablations are scored outside the Hub dataset.
+Use the [open development benchmark](https://huggingface.co/datasets/Meow23423432/containmentlab-tpot-ir-benchmark)
+to score an agent on separate SIEM/SOAR exercises. Keep the evaluator's scores
+and fixture labels out of the model's input. Sensor coverage varies. For
+production evaluation, use independent incidents with verified outcomes.
 
-The user content includes asset, policy version, sensor, protocol, decision
-time, observed event timeline and any available static file reports. The
-agent receives only the dataset row. Reports are embedded and linked to
-visible transfers. The task explicitly marks missing reports. Times are
-relative to the first observed event. The decision cites case-local event
-numbers. Captured executable content and authentication secrets are excluded.
+The public split contains curated training cases. The release reserves
+evaluation cases and excludes related behavior families to reduce leakage.
 
-## Collection and splits
-
-The source is honeypot telemetry selected into a local replay snapshot. The
-pipeline normalizes events, limits near duplicates and separates a UTC holdout
-from earlier training data. Earlier cases sharing known behavior, overlapping
-short sequences or supplied artifact identities with the holdout are excluded.
-The split provides a time holdout. A fixed holdout can have training data on
-either side of its window. Earlier dataset versions may share observations or
-similar case timelines. Use a fresh cohort to evaluate models exposed to those
-versions. Report uncertainty at case level since decision rows from the same
-case are correlated. Evidence coverage depends on the collector projection
-and data retained by Elasticsearch. The evidence collector caps auxiliary
-observations per scan window and excludes Suricata.
-
-## Intended use and limitations
-
-Use this dataset for training, testing and inspecting evidence-grounded
-monitoring, investigation and containment decisions under the supplied
-policies. Treat the labels as policy references. They do not establish that
-an attack succeeded or that a containment action stopped it. The exercise
-replay clock follows event timestamps. Indexing and alert delivery times, asset
-ground truth, and real incident outcomes may be absent. Monitor
-coverage and performance on independently collected data before using results
-to justify automated intervention. Authorization examples may represent modeled
-controls. The holdout and its answer keys stay with the evaluator.
-
-## Reproducibility
-
-`manifest.json` records the release version, source digest, policy version,
-split and coverage counts, and SHA-256 checksums. `schema.json` describes
-decision rows and `evidence.schema.json` describes typed evidence when included.
-Pin the Hub revision or release tag when reporting results. For citation,
-include the dataset title, repository ID and revision used.
+New releases are planned weekly as distinct observations become
+available. Releases contain the cumulative curated training data. Pin the
+Hub commit or record the release number for reproducibility.
+`manifest.json` contains coverage, release metadata, and file checksums.

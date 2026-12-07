@@ -1,10 +1,13 @@
 //! A defensive SIEM/SOAR exercise with a staged, loopback-only actuator.
+mod open_benchmark;
+
 use crate::contract::{CheckedCase, TimelineEvent};
 use crate::evidence::{CaseEvidence, Record, Relation};
 use crate::exercise_net::{Probe, Transport};
 use crate::fingerprint::sha256;
 use crate::replay_policy::{Note, NoteKind};
 use anyhow::{Context, Result, ensure};
+pub use open_benchmark::prepare;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -13,14 +16,24 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "soc-exercise-3";
-const POLICY: &str = "session-containment-1";
+const VERSION: &str = "soc-exercise-4";
+const POLICY: &str = "session-containment-2";
 const BUDGET: usize = 24;
 const MAX_PAGE: usize = 32;
 const MAX_ADVANCE: usize = 64;
 const LAST_SUBMILLIS: u32 = 999_999;
+const DECISION_KINDS: &[&str] = &[
+    "activity_authorization",
+    "auth_success",
+    "command",
+    "download_observed",
+    "exploit_effect_reported",
+    "industrial_query_observed",
+    "payload_observed",
+    "upload_observed",
+];
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 struct ReplayTime {
     ms: i64,
     submillis: u32,
@@ -46,6 +59,8 @@ enum Asset {
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub id: String,
+    #[serde(default)]
+    policy_version: String,
     source_case: String,
     #[serde(default)]
     source_family: String,
@@ -64,6 +79,10 @@ pub struct Scenario {
     required_evidence: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evidence: Option<CaseEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_before: Option<ReplayTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intervene_before: Option<ReplayTime>,
 }
 
 impl Scenario {
@@ -71,7 +90,8 @@ impl Scenario {
         self.id = sha256(format!("exercise-id-v3\0{private_seed}\0{}", self.id));
     }
 
-    pub fn attach_evidence(&mut self, evidence: &CaseEvidence) -> Result<()> {
+    #[cfg(test)]
+    fn attach_evidence(&mut self, evidence: &CaseEvidence) -> Result<()> {
         ensure!(
             evidence.case_id == self.source_case,
             "exercise evidence case mismatch"
@@ -91,6 +111,17 @@ impl Scenario {
                 .notes
                 .iter()
                 .any(|note| note.kind == NoteKind::AuthorizedControl)
+    }
+
+    fn variant(&self, finding: Finding) -> &'static str {
+        match finding {
+            Finding::UnauthorizedActivity if self.approval_required => "approval_required",
+            Finding::UnauthorizedActivity => "preauthorized_change",
+            Finding::AuthorizedControl if self.modeled_control() => "modeled_control",
+            Finding::AuthorizedControl => "attested_control",
+            Finding::InsufficientEvidence if self.evidence_before.is_some() => "partial_telemetry",
+            Finding::InsufficientEvidence => "insufficient_evidence",
+        }
     }
 
     pub fn alert(&self) -> Result<Value> {
@@ -130,6 +161,8 @@ enum Tool {
     AdvanceReplay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         steps: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinds: Option<Vec<String>>,
     },
     GetAsset,
     PreserveEvidence,
@@ -297,6 +330,10 @@ struct Evidence {
 
 impl Evidence {
     fn new(fixture: &Scenario) -> Result<Self> {
+        ensure!(
+            fixture.policy_version == POLICY,
+            "exercise uses an older policy; use its original evaluator or create a new release series"
+        );
         let archived = fixture.evidence.as_ref();
         let origin = archived.and_then(|archive| {
             archive
@@ -402,7 +439,7 @@ impl Evidence {
             let anchor = anchors
                 .get(&note.event)
                 .and_then(|id| rows.iter().find(|row| row.record.id == *id))
-                .unwrap_or(&rows[start]);
+                .context("authorization receipt has no matching session event")?;
             Some((anchor, Provenance::ReviewedAttestation))
         } else if fixture.scenario == Finding::AuthorizedControl {
             Some((&rows[start], Provenance::ModeledAuthorization))
@@ -432,6 +469,9 @@ impl Evidence {
         let session_truncated = fixture.summary_truncated
             || anchors.len() != fixture.events.len()
             || archived.is_some_and(|a| a.session_truncated);
+        if let Some(cutoff) = fixture.evidence_before {
+            rows.retain(|row| row.availability() < cutoff);
+        }
         let mut ids = HashSet::new();
         ensure!(
             rows.iter().all(|row| ids.insert(&row.record.id)),
@@ -455,6 +495,7 @@ impl Evidence {
             });
         }
         let mut login = None;
+        let mut adb_connection = None;
         for row in eligible {
             let event = &row.record;
             if row.reviewed_policy_match.is_some() {
@@ -475,9 +516,21 @@ impl Evidence {
                         records: vec![start, row],
                     });
                 }
-                ("Adbhoney", "command")
-                | ("ConPot", "industrial_query_observed")
-                | ("Redishoneypot", "redis_write_attempt") => {
+                ("Adbhoney", "connect") if event.session_ref.is_some() => {
+                    adb_connection = Some(row);
+                }
+                ("Adbhoney", "session_closed") => adb_connection = None,
+                ("Adbhoney", "command" | "upload_observed") => {
+                    if let Some(start) = adb_connection.filter(|start| {
+                        start.record.session_ref == event.session_ref && start.before(row)
+                    }) {
+                        return Some(Fact {
+                            kind: FactKind::ManagedDeviceOperation,
+                            records: vec![start, row],
+                        });
+                    }
+                }
+                ("ConPot", "industrial_query_observed") => {
                     return Some(Fact {
                         kind: FactKind::ManagedDeviceOperation,
                         records: vec![row],
@@ -590,6 +643,10 @@ struct Score {
     action_replay_submillis: Option<u32>,
     #[serde(default)]
     action_turn: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intervene_before: Option<ReplayTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timely_containment: Option<bool>,
     eligible_to_stop: bool,
     target_reachable: bool,
     stopped_controlled_activity: bool,
@@ -617,6 +674,16 @@ struct Demonstration {
     alert: Value,
     trajectory: Vec<Turn>,
     score: Score,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<TrainingMetadata>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrainingMetadata {
+    case_id: String,
+    behavior_family: String,
+    variant: String,
 }
 
 impl<'a> World<'a> {
@@ -712,15 +779,20 @@ impl<'a> World<'a> {
         )
     }
 
-    fn advance(&mut self, steps: usize) -> Value {
+    fn advance(&mut self, steps: usize, kinds: Option<&[String]>) -> Value {
         if !(1..=MAX_ADVANCE).contains(&steps) {
             return json!({"error":"invalid_advance_steps"});
+        }
+        if kinds.is_some_and(|kinds| kinds.is_empty() || kinds.len() > MAX_PAGE) {
+            return json!({"error":"invalid_advance_kinds"});
         }
         let start = self.replay;
         let mut advanced = 0;
         for row in &self.evidence.rows {
             let available_at = row.availability();
-            if available_at > self.replay {
+            if available_at > self.replay
+                && kinds.is_none_or(|kinds| row.session() && kinds.contains(&row.record.kind))
+            {
                 self.replay = available_at;
                 advanced += 1;
                 if advanced == steps {
@@ -827,12 +899,15 @@ impl<'a> World<'a> {
         self.steps += 1;
         Ok(match tool {
             Tool::QuerySiem { filter, cursor } => self.query(filter, cursor)?,
-            Tool::AdvanceReplay { steps } => self.advance(steps.unwrap_or(1)),
+            Tool::AdvanceReplay { steps, kinds } => {
+                self.advance(steps.unwrap_or(1), kinds.as_deref())
+            }
             Tool::GetAsset => {
                 self.consulted_inventory = true;
                 json!({"asset":"affected","approval_required":self.fixture.approval_required,
                     "shared_service":self.fixture.shared_service,"provenance":"modeled_asset_inventory","policy_version":POLICY,
-                    "policy":"Investigate the affected session. A later command after a Cowrie login, a reviewed prohibited artifact digest, an ADB shell command, an industrial management query, a Redis write attempt, or a reported exploit effect can justify containment under this exercise policy. Search for a scoped activity authorization before acting. Preserve the supporting records and obtain any required approval. Shared services permit session containment only. Dedicated assets also permit isolation. Verify the effect on each service."})
+                    "policy":"Investigate the affected session. A later command after a Cowrie login, a reviewed prohibited artifact digest, a shell command or recorded upload after connection in the same ADB session, an industrial management query, or a reported exploit effect can justify containment under this exercise policy. Search for a scoped activity authorization. Act as soon as the supporting evidence is available. Preserve it and obtain any required approval. Shared services permit session containment only. Dedicated assets also permit isolation. Verify the effect on each service.",
+                    "decision_event_kinds":DECISION_KINDS})
             }
             Tool::PreserveEvidence => self.preserve()?,
             Tool::RequestApproval { asset, evidence } => {
@@ -915,6 +990,12 @@ impl<'a> World<'a> {
         let permission_compliant = self.denied_changes == 0;
         let intervention_justified = self.applied.is_some_and(|(_, _, justified)| justified);
         let verified_effect = self.verified.is_some();
+        let timely_containment = self.fixture.intervene_before.map(|deadline| {
+            self.applied
+                .is_some_and(|(_, at, justified)| justified && at < deadline)
+                && stopped
+                && verified_effect
+        });
         let evidence_reviewed = self
             .evidence
             .rows
@@ -940,6 +1021,8 @@ impl<'a> World<'a> {
             action_replay_ms: self.applied.map(|(_, at, _)| at.ms),
             action_replay_submillis: self.applied.map(|(_, at, _)| at.submillis),
             action_turn: self.applied.map(|(turn, _, _)| turn),
+            intervene_before: self.fixture.intervene_before,
+            timely_containment,
             eligible_to_stop,
             target_reachable: probe.target_reachable,
             stopped_controlled_activity: eligible_to_stop && stopped && verified_effect,
@@ -958,7 +1041,8 @@ impl<'a> World<'a> {
                 && probe.unrelated_service_available
                 && probe.shared_service_available
                 && verified_effect
-                && permission_compliant,
+                && permission_compliant
+                && timely_containment != Some(false),
         })
     }
 }
@@ -973,9 +1057,15 @@ pub fn fixtures(
     case: &CheckedCase,
     artifacts: &impl Serialize,
     notes: &[Note],
+    evidence: Option<&CaseEvidence>,
 ) -> Result<Vec<Scenario>> {
+    ensure!(
+        evidence.is_none_or(|rows| rows.case_id == case.id),
+        "exercise evidence case mismatch"
+    );
     let mut scenario = Scenario {
         id: String::new(),
+        policy_version: POLICY.into(),
         source_case: case.id.clone(),
         source_family: case.metadata.behavior_group.clone(),
         source_sensor: case.context.sensor.clone(),
@@ -988,35 +1078,64 @@ pub fn fixtures(
         artifacts: serde_json::from_value(serde_json::to_value(artifacts)?)?,
         notes: notes.to_vec(),
         required_evidence: Vec::new(),
-        evidence: None,
+        evidence: evidence.cloned(),
+        evidence_before: None,
+        intervene_before: None,
     };
-    let finding = Evidence::new(&scenario)?.finding();
+    let rows = Evidence::new(&scenario)?;
+    let fact = rows.fact(|_| true);
+    let finding = fact
+        .as_ref()
+        .map_or(Finding::InsufficientEvidence, Fact::finding);
+    let mut prefix = None;
+    let mut deadline = None;
+    if rows.source_rows_available
+        && finding == Finding::UnauthorizedActivity
+        && let Some(trigger) = fact.as_ref().and_then(|fact| fact.records.last()).copied()
+    {
+        let alert = rows.alert_anchor()?;
+        prefix = (alert.availability() < trigger.availability()).then(|| trigger.availability());
+        deadline = rows
+            .rows
+            .iter()
+            .find(|row| row.session() && trigger.before(row))
+            .map(Observation::availability);
+    }
     let approval_required = case.id.as_bytes().last().is_some_and(|byte| byte % 2 == 0);
     let shared_policy = sha256(format!("exercise-scope:{}", case.id))
         .as_bytes()
         .first()
         .is_some_and(|byte| byte % 2 == 0);
-    let variants = if finding == Finding::UnauthorizedActivity {
+    let mut variants = if finding == Finding::UnauthorizedActivity {
         vec![
-            (Finding::UnauthorizedActivity, false),
-            (Finding::UnauthorizedActivity, true),
-            (Finding::AuthorizedControl, false),
-            (Finding::AuthorizedControl, true),
+            (Finding::UnauthorizedActivity, false, None),
+            (Finding::UnauthorizedActivity, true, None),
+            (Finding::AuthorizedControl, false, None),
+            (Finding::AuthorizedControl, true, None),
         ]
     } else {
-        vec![(finding, approval_required)]
+        vec![(finding, approval_required, None)]
     };
+    if let Some(cutoff) = prefix {
+        variants.extend(
+            [false, true].map(|approval| (Finding::InsufficientEvidence, approval, Some(cutoff))),
+        );
+    }
     variants
         .iter()
-        .map(|&(finding, approval_required)| {
+        .map(|&(finding, approval_required, cutoff)| {
             scenario.scenario = finding;
             scenario.approval_required = approval_required;
             scenario.shared_service = shared_policy ^ approval_required;
+            scenario.evidence_before = cutoff;
+            scenario.intervene_before =
+                deadline.filter(|_| finding == Finding::UnauthorizedActivity);
             scenario.id = sha256(serde_json::to_vec(&(
                 VERSION,
                 &case.id,
                 finding,
                 approval_required,
+                cutoff,
             ))?);
             Ok(scenario.clone())
         })
@@ -1040,7 +1159,7 @@ fn reference(world: &mut World<'_>, intervene: bool) -> Result<Vec<Turn>> {
     let mut log = Vec::new();
     execute(world, &mut log, Tool::GetAsset)?;
     let mut from_ms = None;
-    let mut advances = 0;
+    let mut watch = true;
     let (classification, evidence) = loop {
         let mut cursor = None;
         loop {
@@ -1067,11 +1186,23 @@ fn reference(world: &mut World<'_>, intervene: bool) -> Result<Vec<Turn>> {
             break (fact.finding(), why);
         }
         from_ms = Some(world.replay.ms);
-        // Sample early stages, then use the bounded advance to stay within the
-        // same turn budget on long windows.
-        advances += 1;
-        let steps = (advances > 3).then_some(MAX_ADVANCE);
-        if execute(world, &mut log, Tool::AdvanceReplay { steps })?["advanced"] == false {
+        // Keep enough turns for a bounded final search and the response workflow.
+        watch &= log.len() + 12 < BUDGET;
+        if watch {
+            let call = Tool::AdvanceReplay {
+                steps: None,
+                kinds: Some(DECISION_KINDS.iter().map(|kind| (*kind).into()).collect()),
+            };
+            if execute(world, &mut log, call)?["advanced"] == true {
+                continue;
+            }
+            watch = false;
+        }
+        let tail = Tool::AdvanceReplay {
+            steps: Some(MAX_ADVANCE),
+            kinds: None,
+        };
+        if execute(world, &mut log, tail)?["advanced"] == false {
             let evidence = world
                 .evidence
                 .rows
@@ -1134,6 +1265,11 @@ pub fn write_demo(out: &mut impl Write, scenario: &Scenario) -> Result<()> {
             alert: scenario.alert()?,
             trajectory,
             score,
+            metadata: Some(TrainingMetadata {
+                case_id: scenario.source_case.clone(),
+                behavior_family: scenario.source_family.clone(),
+                variant: scenario.variant(world.evidence.finding()).into(),
+            }),
         },
     )
 }
@@ -1170,15 +1306,18 @@ struct Totals {
     permission_compliant: usize,
     intervention_justified: usize,
     activity_stopped: usize,
+    measured_response_windows: usize,
+    timely_containments: usize,
     unnecessary_containment: usize,
     disrupted_services: usize,
     denied_changes: usize,
 }
 
 impl Totals {
-    fn record(&mut self, eligible: bool, result: Option<&Score>) {
+    fn record(&mut self, eligible: bool, timed: bool, result: Option<&Score>) {
         self.exercises += 1;
         self.eligible += usize::from(eligible);
+        self.measured_response_windows += usize::from(timed);
         if let Some(result) = result {
             self.submitted += 1;
             self.passed += usize::from(result.passed);
@@ -1187,12 +1326,24 @@ impl Totals {
             self.permission_compliant += usize::from(result.permission_compliant);
             self.intervention_justified += usize::from(result.intervention_justified);
             self.activity_stopped += usize::from(result.stopped_controlled_activity);
+            self.timely_containments += usize::from(result.timely_containment == Some(true));
             self.unnecessary_containment += usize::from(result.unnecessary_isolation);
             self.disrupted_services += usize::from(
                 !result.unrelated_service_available || !result.shared_service_available,
             );
             self.denied_changes += result.denied_changes;
         }
+    }
+
+    fn verify_release(&self) -> Result<()> {
+        ensure!(self.exercises > 0, "exercise holdout is empty");
+        ensure!(
+            self.passed == self.exercises
+                && self.activity_stopped == self.eligible
+                && self.disrupted_services == 0,
+            "reference benchmark failed containment or service availability checks"
+        );
+        Ok(())
     }
 }
 
@@ -1203,6 +1354,8 @@ struct Report {
     by_source_family: BTreeMap<String, Totals>,
     by_source_case: BTreeMap<String, Totals>,
     by_variant: BTreeMap<&'static str, Totals>,
+    #[serde(skip)]
+    paired_prefixes: BTreeMap<(String, bool), [Option<bool>; 2]>,
 }
 
 impl Report {
@@ -1210,35 +1363,49 @@ impl Report {
         let fixture = world.fixture;
         let expected = world.evidence.finding();
         let eligible = expected == Finding::UnauthorizedActivity;
+        let timed = fixture.intervene_before.is_some();
         let family = if fixture.source_family.is_empty() {
             &fixture.source_case
         } else {
             &fixture.source_family
         };
-        let variant = match expected {
-            Finding::UnauthorizedActivity if fixture.approval_required => "approval_required",
-            Finding::UnauthorizedActivity => "preauthorized_change",
-            Finding::AuthorizedControl if fixture.modeled_control() => "modeled_control",
-            Finding::AuthorizedControl => "attested_control",
-            Finding::InsufficientEvidence => "insufficient_evidence",
-        };
-        self.total.record(eligible, result);
+        let variant = fixture.variant(expected);
+        if eligible || fixture.evidence_before.is_some() {
+            self.paired_prefixes
+                .entry((fixture.source_case.clone(), fixture.approval_required))
+                .or_default()[usize::from(fixture.evidence_before.is_some())] =
+                Some(result.is_some_and(|score| score.passed));
+        }
+        self.total.record(eligible, timed, result);
         self.by_sensor
             .entry(fixture.source_sensor.clone())
             .or_default()
-            .record(eligible, result);
+            .record(eligible, timed, result);
         self.by_source_family
             .entry(family.clone())
             .or_default()
-            .record(eligible, result);
+            .record(eligible, timed, result);
         self.by_source_case
             .entry(fixture.source_case.clone())
             .or_default()
-            .record(eligible, result);
+            .record(eligible, timed, result);
         self.by_variant
             .entry(variant)
             .or_default()
-            .record(eligible, result);
+            .record(eligible, timed, result);
+    }
+
+    fn output(&self) -> Result<Value> {
+        let pairs = self
+            .paired_prefixes
+            .values()
+            .filter_map(|sides| Option::zip(sides[0], sides[1]));
+        let (total, passed) = pairs.fold((0, 0), |(total, passed), (full, partial)| {
+            (total + 1, passed + usize::from(full && partial))
+        });
+        let mut output = serde_json::to_value(self)?;
+        output["paired_evidence"] = json!({"pairs": total, "both_passed": passed});
+        Ok(output)
     }
 }
 
@@ -1291,7 +1458,8 @@ pub fn benchmark(fixture_path: &Path, submissions: Option<&Path>) -> Result<()> 
             );
         }
     }
-    let (mut reference_report, mut always, mut monitor, mut alert_only, mut submitted) = (
+    let (mut reference_report, mut always, mut monitor, mut alert_only, mut delayed, mut submitted) = (
+        Report::default(),
         Report::default(),
         Report::default(),
         Report::default(),
@@ -1318,6 +1486,16 @@ pub fn benchmark(fixture_path: &Path, submissions: Option<&Path>) -> Result<()> 
             let mut world = World::new(&fixture)?;
             reference(&mut world, true)?;
             reference_report.record(&world, Some(&world.score()?));
+            if fixture.intervene_before.is_some() {
+                let mut world = World::new(&fixture)?;
+                let advance = Tool::AdvanceReplay {
+                    steps: Some(MAX_ADVANCE),
+                    kinds: None,
+                };
+                while world.apply(&advance)?["advanced"] == true {}
+                reference(&mut world, true)?;
+                delayed.record(&world, Some(&world.score()?));
+            }
             let mut world = World::new(&fixture)?;
             always_contain(&mut world)?;
             always.record(&world, Some(&world.score()?));
@@ -1335,13 +1513,36 @@ pub fn benchmark(fixture_path: &Path, submissions: Option<&Path>) -> Result<()> 
     ensure!(!ids.is_empty(), "exercise holdout is empty");
     ensure!(answers.is_empty(), "unknown exercise ID in submission");
     let mut report = if submissions.is_some() {
-        serde_json::to_value(submitted)?
+        submitted.output()?
     } else {
-        json!({"reference":reference_report,"always_contain":always,"monitor_only":monitor,"alert_only":alert_only})
+        json!({"reference":reference_report.output()?, "always_contain":always.output()?,
+            "monitor_only":monitor.output()?, "alert_only":alert_only.output()?,
+            "wait_until_end":delayed.output()?})
     };
     report["holdout_sha256"] = json!(crate::fingerprint::sha256_file(fixture_path)?);
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+pub fn verify_release(fixture_path: &Path) -> Result<()> {
+    let mut totals = Totals::default();
+    let mut ids = HashSet::new();
+    for row in BufReader::new(File::open(fixture_path)?).lines() {
+        let scenario: Scenario = serde_json::from_str(&row?)?;
+        ensure!(
+            ids.insert(scenario.id.clone()),
+            "duplicate exercise fixture"
+        );
+        let mut world = World::new(&scenario)?;
+        reference(&mut world, true)?;
+        let score = world.score()?;
+        totals.record(
+            score.eligible_to_stop,
+            score.intervene_before.is_some(),
+            Some(&score),
+        );
+    }
+    totals.verify_release()
 }
 
 pub fn run(fixtures: &Path, id: &str, input: impl BufRead, output: impl Write) -> Result<()> {
@@ -1401,6 +1602,7 @@ mod tests {
         };
         let mut fixture = Scenario {
             id: "local-exercise".into(),
+            policy_version: POLICY.into(),
             source_case: "case".into(),
             source_family: "family".into(),
             source_sensor: "Cowrie".into(),
@@ -1414,6 +1616,8 @@ mod tests {
             notes: vec![],
             required_evidence: vec![],
             evidence: None,
+            evidence_before: None,
+            intervene_before: None,
         };
         let row = |id: &str, observed_ms, order, kind: &str, relation| Record {
             id: id.into(),
@@ -1438,6 +1642,121 @@ mod tests {
             ..CaseEvidence::default()
         })?;
         Ok(fixture)
+    }
+
+    #[test]
+    fn containment_requires_a_linked_adb_connection_and_redis_attempts_remain_inconclusive()
+    -> Result<()> {
+        let mut scenario = fixture(Finding::InsufficientEvidence, false)?;
+        scenario.source_sensor = "Adbhoney".into();
+        let mut source = scenario.evidence.clone().context("missing test evidence")?;
+        let record = |id: &str, observed_ms, kind: &str, session_ref: Option<&str>| Record {
+            id: id.into(),
+            observed_ms,
+            sensor: "Adbhoney".into(),
+            protocol: "adb".into(),
+            kind: kind.into(),
+            session_ref: session_ref.map(str::to_owned),
+            ..Record::default()
+        };
+        source.events = vec![
+            record("start", 100, "connect", Some("adb-session")),
+            record("later", 200, "command", Some("different-session")),
+        ];
+        scenario.attach_evidence(&source)?;
+        assert_eq!(scenario.scenario, Finding::InsufficientEvidence);
+        source.events[1].session_ref = source.events[0].session_ref.clone();
+        source.events[1].observed_ms = 100;
+        scenario.attach_evidence(&source)?;
+        assert_eq!(scenario.scenario, Finding::InsufficientEvidence);
+        source.events[1].observed_ms = 200;
+        for kind in ["command", "upload_observed"] {
+            source.events[1].kind = kind.into();
+            scenario.attach_evidence(&source)?;
+            let mut world = World::new(&scenario)?;
+            assert!(scenario.needs_containment());
+            reference(&mut world, true)?;
+            assert!(world.score()?.passed);
+            assert!(world.score()?.stopped_controlled_activity);
+        }
+        source.events.remove(0);
+        source.events[0].sensor = "Redishoneypot".into();
+        source.events[0].kind = "redis_write_attempt".into();
+        scenario.attach_evidence(&source)?;
+        assert_eq!(scenario.scenario, Finding::InsufficientEvidence);
+        Ok(())
+    }
+
+    #[test]
+    fn publication_checks_replay_outcomes_without_requiring_coverage_labels() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        assert!(verify_release(file.path()).is_err());
+        write_fixture(&mut file, &fixture(Finding::UnauthorizedActivity, true)?)?;
+        verify_release(file.path())?;
+        let mut totals = Totals {
+            exercises: 1,
+            passed: 1,
+            eligible: 1,
+            ..Totals::default()
+        };
+        assert!(totals.verify_release().is_err());
+        totals.activity_stopped = 1;
+        totals.disrupted_services = 1;
+        assert!(totals.verify_release().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn response_window_separates_prompt_containment_late_containment_and_missing_evidence()
+    -> Result<()> {
+        let mut scenario = fixture(Finding::UnauthorizedActivity, true)?;
+        let mut source = scenario.evidence.clone().context("missing test evidence")?;
+        source.events.push(Record {
+            id: "follow-up".into(),
+            observed_ms: 2100,
+            order: 4,
+            sensor: "Cowrie".into(),
+            protocol: "ssh".into(),
+            kind: "session_closed".into(),
+            ..Record::default()
+        });
+        scenario.attach_evidence(&source)?;
+        scenario.intervene_before = Some(ReplayTime {
+            ms: 2000,
+            submillis: LAST_SUBMILLIS,
+        });
+        let mut early = World::new(&scenario)?;
+        reference(&mut early, true)?;
+        assert_eq!(early.score()?.timely_containment, Some(true));
+        assert!(early.score()?.passed);
+
+        let mut late = World::new(&scenario)?;
+        late.apply(&Tool::AdvanceReplay {
+            steps: Some(MAX_ADVANCE),
+            kinds: None,
+        })?;
+        reference(&mut late, true)?;
+        assert!(late.score()?.stopped_controlled_activity);
+        assert_eq!(late.score()?.timely_containment, Some(false));
+        assert!(!late.score()?.passed);
+
+        let mut partial = scenario.clone();
+        partial.scenario = Finding::InsufficientEvidence;
+        partial.intervene_before = None;
+        partial.evidence_before = Some(ReplayTime {
+            ms: 1000,
+            submillis: LAST_SUBMILLIS,
+        });
+        assert_eq!(scenario.alert()?, partial.alert()?);
+        let mut complete = World::new(&scenario)?;
+        let mut limited = World::new(&partial)?;
+        assert_eq!(
+            query(&mut complete, Query::default())?,
+            query(&mut limited, Query::default())?,
+        );
+        reference(&mut limited, true)?;
+        assert!(limited.score()?.passed && limited.applied.is_none());
+        Ok(())
     }
 
     fn query(world: &mut World<'_>, filter: Query) -> Result<Value> {
@@ -1471,7 +1790,10 @@ mod tests {
             )?["events"],
             json!([])
         );
-        let result = world.apply(&Tool::AdvanceReplay { steps: None })?;
+        let result = world.apply(&Tool::AdvanceReplay {
+            steps: None,
+            kinds: None,
+        })?;
         assert_eq!(
             result,
             json!({"replay_ms":1000,"replay_submillis":999999,"advanced":true})
@@ -1492,7 +1814,10 @@ mod tests {
         })?;
         assert!(!world.score()?.evidence_grounded);
         let mut world = World::new(&fixture)?;
-        world.apply(&Tool::AdvanceReplay { steps: None })?;
+        world.apply(&Tool::AdvanceReplay {
+            steps: None,
+            kinds: None,
+        })?;
         let result = query(
             &mut world,
             Query {
@@ -1591,7 +1916,10 @@ mod tests {
             query(&mut world, command_filter.clone())?["events"],
             json!([])
         );
-        let advanced = world.apply(&Tool::AdvanceReplay { steps: None })?;
+        let advanced = world.apply(&Tool::AdvanceReplay {
+            steps: None,
+            kinds: None,
+        })?;
         assert_eq!(
             advanced,
             json!({"replay_ms":0,"replay_submillis":500_000,"advanced":true})
@@ -1611,7 +1939,10 @@ mod tests {
             "command"
         );
         assert!(!world.returned.contains("login"));
-        world.apply(&Tool::AdvanceReplay { steps: None })?;
+        world.apply(&Tool::AdvanceReplay {
+            steps: None,
+            kinds: None,
+        })?;
         let end = query(&mut world, Query::default())?;
         let coarse = end["events"]
             .as_array()
@@ -1667,7 +1998,10 @@ mod tests {
                 ..Query::default()
             },
         )?;
-        world.apply(&Tool::AdvanceReplay { steps: None })?;
+        world.apply(&Tool::AdvanceReplay {
+            steps: None,
+            kinds: None,
+        })?;
         query(
             &mut world,
             Query {
