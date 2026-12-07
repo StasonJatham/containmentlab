@@ -13,6 +13,9 @@ struct SeriesMetadata {
 }
 
 pub fn exercise_holdout(release: &Path) -> Result<PathBuf> {
+    if release.symlink_metadata()?.file_type().is_file() {
+        return Ok(release.to_owned());
+    }
     let replay = release.join("replay");
     let path = replay.join("private/exercise-holdout.jsonl");
     let metadata: SeriesMetadata = serde_json::from_reader(BufReader::new(File::open(
@@ -63,9 +66,7 @@ fn pinned_holdout(series: &Path) -> Result<(Option<String>, Option<String>)> {
 
 pub fn build(config: &Config, args: Release) -> Result<()> {
     crate::hub::validate_release(&args.version)?;
-    let series = args
-        .directory
-        .unwrap_or_else(|| config.root.join("releases"));
+    let series = config.release_series(args.directory);
     fs::create_dir_all(&series)?;
     let lock = File::open(&series)?;
     lock.try_lock()

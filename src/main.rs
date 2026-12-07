@@ -8,6 +8,7 @@ mod exercise_net;
 mod fingerprint;
 mod grading;
 mod hub;
+mod hub_upload;
 mod options;
 mod outcomes;
 mod publish;
@@ -115,6 +116,11 @@ fn run() -> Result<()> {
                 Grade::Exercise { release, calls } => {
                     exercise::benchmark(&release::exercise_holdout(&release)?, calls.as_deref())
                 }
+                Grade::PrepareBenchmark {
+                    output,
+                    sources,
+                    protected,
+                } => exercise::prepare(&output, &sources, &protected),
                 Grade::Replay {
                     release,
                     predictions,
@@ -146,6 +152,7 @@ fn run() -> Result<()> {
             );
         }
         Command::Release(args) => return release::build(&Config::load()?, args),
+        Command::Publish(args) => return hub_upload::publish(&Config::load()?, args),
         command => (Config::load()?, command),
     };
     let (config, command) = config;
